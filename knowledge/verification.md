@@ -37,6 +37,12 @@ cargo test --locked --lib store::benchmarks::live_activity_payload_heavy -- --ig
 
 For peak process memory, use the test executable path printed by `cargo test --locked --lib --no-run`. Run the executable directly with `store::benchmarks::live_activity_payload_heavy --ignored --exact --nocapture` under `/usr/bin/time -l` on macOS or `/usr/bin/time -v` on Linux. Peak memory includes fixture setup. Use the same Rust build profile when comparing results.
 
+The literal history-search benchmark uses 10,000 messages of roughly 4 KiB each. It reports separate medians for a rare literal match after a NUL byte, a missing literal, and a missing search term with a common prefix.
+
+```sh
+cargo test --locked --release --lib store::benchmarks::literal_history_search -- --ignored --exact --nocapture
+```
+
 ## Verify language packages
 
 Run the installed consumer for the binding you changed. The packaging guides cover prerequisites, distribution artifacts, and fixture coverage. [Python release wheels](python-sdk.md#build-and-test-from-a-checkout) · [TypeScript tarballs](typescript-sdk.md#build-and-test-from-a-checkout)

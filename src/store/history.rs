@@ -1,5 +1,29 @@
 use super::*;
 
+pub(super) fn register_search(db: &Connection) -> rusqlite::Result<()> {
+    use rusqlite::functions::FunctionFlags;
+
+    db.create_scalar_function(
+        "history_contains",
+        2,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_DIRECTONLY,
+        |args| {
+            let bytes = |index| {
+                let value = args.get_raw(index);
+                value.as_bytes().map_err(|_| {
+                    rusqlite::Error::InvalidFunctionParameterType(index, value.data_type())
+                })
+            };
+            let (haystack, lowercase_needle) = (bytes(0)?, bytes(1)?);
+            // Match bytes so embedded NUL and non-ASCII bytes keep their literal meaning.
+            Ok(lowercase_needle.len() <= haystack.len()
+                && memchr::memmem::find(&haystack.to_ascii_lowercase(), lowercase_needle).is_some())
+        },
+    )
+}
+
 pub(super) fn message_row(r: &Row<'_>) -> rusqlite::Result<Message> {
     decode_message(r, r.get(3)?)
 }
@@ -260,7 +284,7 @@ impl Database {
              FROM run r CROSS JOIN message m ON m.run_id=r.id WHERE r.thread_id=?1
              AND coalesce(r.delivery_slot,r.ordinal)<=?2
              AND (coalesce(r.delivery_slot,r.ordinal),m.rowid)<(?2,?3)
-             AND (?4='' OR instr(CAST(lower(m.text) AS BLOB),CAST(lower(?4) AS BLOB))>0)
+             AND (?4='' OR history_contains(m.text,lower(?4)))
              ORDER BY coalesce(r.delivery_slot,r.ordinal) DESC,m.rowid DESC LIMIT ?5",
         )?;
         let mut messages = stmt

@@ -359,7 +359,7 @@ async fn bounded_history_and_retained_replay_match_the_reopened_snapshot() -> Re
         action,
     };
     // Place a multibyte scalar at the preview boundary and a literal search hit after NUL.
-    let huge = format!("{}🦀\0{}_% HIT", "a".repeat(4095), "b".repeat(300_000));
+    let huge = format!("{}🦀\0{}_% HIT Éabc", "a".repeat(4095), "b".repeat(300_000));
     for i in 0..69 {
         rt.dispatch(command(
             format!("q-{i}"),
@@ -412,6 +412,18 @@ async fn bounded_history_and_retained_replay_match_the_reopened_snapshot() -> Re
         },
     ))?;
     assert_eq!(rt.queued_messages(thread)?, queued);
+    let search = rt.history_with_activity(thread, None, "_% hit", 1)?;
+    let cursor = search.history.older.as_ref().unwrap();
+    assert_eq!(
+        Some(&search.history.messages[0].message.id),
+        with_file.message_id.as_ref()
+    );
+    let older_match = rt.history_with_activity(thread, Some(cursor), "_% hit", 1)?;
+    assert_eq!(
+        older_match.history.messages[0].message.id,
+        queued[12].message_id
+    );
+    assert!(older_match.history.older.is_none());
     let attached = rt
         .detail(thread, None, "", 1)?
         .history
@@ -484,6 +496,19 @@ async fn bounded_history_and_retained_replay_match_the_reopened_snapshot() -> Re
     assert!(found[0].truncated);
     assert_eq!(found[0].message.text.len(), 4095);
     assert_eq!(rt.read_message(thread, &found[0].message.id)?.text, huge);
+    for query in ["🦀\0b", "ÉABC"] {
+        let matches = rt.history_with_activity(thread, None, query, 2)?;
+        assert_eq!(matches.history.messages[0].message.id, found[0].message.id);
+        assert_eq!(matches.history.messages.len(), 1);
+    }
+    for query in ["éabc", "_x hit", "hit Éabcd"] {
+        assert!(
+            rt.history_with_activity(thread, None, query, 2)?
+                .history
+                .messages
+                .is_empty()
+        );
+    }
     let mut pages = Vec::new();
     let mut cursor = None;
     loop {

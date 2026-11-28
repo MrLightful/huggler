@@ -91,3 +91,43 @@ fn live_activity_typical() -> Result<()> {
 fn live_activity_payload_heavy() -> Result<()> {
     live_activity(1500, 16 * 1024)
 }
+
+#[test]
+#[ignore = "performance benchmark, run in isolation"]
+fn literal_history_search() -> Result<()> {
+    const RUNS: i64 = 10_000;
+    let directory = tempfile::tempdir()?;
+    let (mut db, thread) = open_conversation(directory.path())?;
+    let text = "Build output: compiled dependencies and checked types.\n".repeat(80);
+    let rare = format!("{text}\0Rare_% Tag");
+    let tx = db.db.transaction()?;
+    {
+        let mut run =
+            tx.prepare("INSERT INTO run(id,thread_id,ordinal,status) VALUES(?,?,?,'completed')")?;
+        let mut message =
+            tx.prepare("INSERT INTO message(id,run_id,role,text) VALUES(?,?,'assistant',?)")?;
+        for index in 0..RUNS {
+            let id = format!("run-{index}");
+            run.execute(params![id, thread.0, index])?;
+            let body = if index == RUNS / 2 { &rare } else { &text };
+            message.execute(params![id, id, body])?;
+        }
+    }
+    tx.commit()?;
+
+    for (label, query, expected) in [
+        ("rare literal hit after NUL", "rArE_% TaG", 1),
+        ("missing literal", "x%_never", 0),
+        ("missing common prefix", "Build absent", 0),
+    ] {
+        assert_eq!(
+            db.history(&thread, None, query, 32)?.messages.len(),
+            expected
+        );
+        measure(label, || {
+            black_box(db.history(&thread, None, query, 32)?);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
