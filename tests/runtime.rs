@@ -348,6 +348,66 @@ async fn process_loss_recovers_a_claimed_turn_without_reissuing_it() {
 }
 
 #[tokio::test]
+async fn queued_message_previews_track_delivery_order_and_edits() -> Result<()> {
+    let temp = tempdir()?;
+    let (rt, first) = start_stalled(temp.path()).await;
+    let thread = &first.thread_id;
+    let command = |id: &str, action| Command {
+        id: CommandId(id.into()),
+        thread_id: thread.clone(),
+        action,
+    };
+    assert!(rt.queued_messages(thread)?.is_empty());
+
+    let text = format!("{}🦀", "a".repeat(4095));
+    let plain = rt.dispatch(command("plain", Action::Enqueue { text: text.clone() }))?;
+    let attached = rt.dispatch(command(
+        "attached",
+        Action::EnqueueAttachments {
+            text,
+            files: vec![TextAttachment {
+                name: "notes.txt".into(),
+                content: "attachment body".into(),
+            }],
+        },
+    ))?;
+    let queued = rt.queued_messages(thread)?;
+    assert_eq!(queued.len(), 2);
+    assert_eq!(queued[0].message_id, plain.message_id.unwrap());
+    assert_eq!(queued[1].message_id, attached.message_id.unwrap());
+    assert_eq!(queued[0].preview, "a".repeat(4095));
+    assert_eq!(queued[1].preview, queued[0].preview);
+    assert!(queued.iter().all(|item| item.truncated));
+    assert!(queued[0].attachment_names.is_empty());
+    assert_eq!(queued[1].attachment_names, ["notes.txt"]);
+
+    rt.dispatch(command(
+        "move",
+        Action::MoveQueued {
+            run: queued[1].run_id.clone(),
+            before: Some(queued[0].run_id.clone()),
+        },
+    ))?;
+    assert_eq!(
+        rt.queued_messages(thread)?,
+        [queued[1].clone(), queued[0].clone()]
+    );
+    rt.dispatch(command(
+        "edit",
+        Action::EditQueued {
+            run: queued[1].run_id.clone(),
+            text: "edited".into(),
+        },
+    ))?;
+    let edited = rt.queued_messages(thread)?.remove(0);
+    assert_eq!(edited.message_id, queued[1].message_id);
+    assert_eq!(edited.preview, "edited");
+    assert!(edited.attachment_names.is_empty());
+    assert!(!edited.truncated);
+    rt.close().await
+}
+
+#[tokio::test]
 async fn bounded_history_and_retained_replay_match_the_reopened_snapshot() -> Result<()> {
     let temp = tempdir()?;
     let (rt, first) = start_stalled(temp.path()).await;
@@ -360,8 +420,9 @@ async fn bounded_history_and_retained_replay_match_the_reopened_snapshot() -> Re
     };
     // Place a multibyte scalar at the preview boundary and a literal search hit after NUL.
     let huge = format!("{}🦀\0{}_% HIT Éabc", "a".repeat(4095), "b".repeat(300_000));
+    let mut older_match_id = None;
     for i in 0..69 {
-        rt.dispatch(command(
+        let receipt = rt.dispatch(command(
             format!("q-{i}"),
             Action::Enqueue {
                 text: if i == 12 {
@@ -371,6 +432,9 @@ async fn bounded_history_and_retained_replay_match_the_reopened_snapshot() -> Re
                 },
             },
         ))?;
+        if i == 12 {
+            older_match_id = receipt.message_id;
+        }
     }
     let with_file = rt.dispatch(command(
         "q-69".into(),
@@ -382,36 +446,6 @@ async fn bounded_history_and_retained_replay_match_the_reopened_snapshot() -> Re
             }],
         },
     ))?;
-    let queued = rt.queued_messages(thread)?;
-    assert_eq!(queued.len(), 70);
-    assert_eq!(queued[0].preview, "q0");
-    assert_eq!(queued[12].preview.len(), 4095);
-    assert!(queued[12].truncated);
-    let attached_queue_item = &queued[69];
-    assert_eq!(
-        Some(&attached_queue_item.message_id),
-        with_file.message_id.as_ref()
-    );
-    assert_eq!(attached_queue_item.attachment_names, ["empty.txt"]);
-    assert_eq!(attached_queue_item.preview, queued[12].preview);
-    assert!(attached_queue_item.truncated);
-    let moved = command(
-        "move".into(),
-        Action::MoveQueued {
-            run: queued[69].run_id.clone(),
-            before: Some(queued[0].run_id.clone()),
-        },
-    );
-    rt.dispatch(moved)?;
-    assert_eq!(rt.queued_messages(thread)?[0], queued[69]);
-    rt.dispatch(command(
-        "move-back".into(),
-        Action::MoveQueued {
-            run: queued[69].run_id.clone(),
-            before: None,
-        },
-    ))?;
-    assert_eq!(rt.queued_messages(thread)?, queued);
     let search = rt.history_with_activity(thread, None, "_% hit", 1)?;
     let cursor = search.history.older.as_ref().unwrap();
     assert_eq!(
@@ -420,8 +454,8 @@ async fn bounded_history_and_retained_replay_match_the_reopened_snapshot() -> Re
     );
     let older_match = rt.history_with_activity(thread, Some(cursor), "_% hit", 1)?;
     assert_eq!(
-        older_match.history.messages[0].message.id,
-        queued[12].message_id
+        Some(&older_match.history.messages[0].message.id),
+        older_match_id.as_ref()
     );
     assert!(older_match.history.older.is_none());
     let attached = rt
@@ -453,11 +487,6 @@ async fn bounded_history_and_retained_replay_match_the_reopened_snapshot() -> Re
         },
     );
     let receipt = rt.dispatch(edited.clone())?;
-    let queued = rt.queued_messages(thread)?;
-    let edited_queue_item = queued.last().unwrap();
-    assert_eq!(edited_queue_item.preview, "edited");
-    assert!(edited_queue_item.attachment_names.is_empty());
-    assert!(!edited_queue_item.truncated);
     assert!(
         rt.detail(thread, None, "", 1)?.history.messages[0]
             .files

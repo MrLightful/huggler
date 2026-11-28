@@ -1,5 +1,5 @@
 use super::*;
-use std::{hint::black_box, time::Instant};
+use std::{hint::black_box, ops::Range, time::Instant};
 
 fn open_conversation(directory: &Path) -> Result<(Database, ThreadId)> {
     let mut db = Database::open(directory)?;
@@ -92,6 +92,65 @@ fn live_activity_payload_heavy() -> Result<()> {
     live_activity(1500, 16 * 1024)
 }
 
+fn seed_settled_messages<'a>(
+    db: &mut Database,
+    thread: &ThreadId,
+    ordinals: Range<i64>,
+    body: impl Fn(i64) -> &'a str,
+) -> Result<()> {
+    let tx = db.db.transaction()?;
+    {
+        let mut run =
+            tx.prepare("INSERT INTO run(id,thread_id,ordinal,status) VALUES(?,?,?,'completed')")?;
+        let mut message =
+            tx.prepare("INSERT INTO message(id,run_id,role,text) VALUES(?,?,'assistant',?)")?;
+        for index in ordinals {
+            let id = format!("run-{index}");
+            run.execute(params![id, thread.0, index])?;
+            message.execute(params![id, id, body(index)])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "performance benchmark, run in isolation"]
+fn queued_messages_with_settled_history() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let (mut db, thread) = open_conversation(directory.path())?;
+    let body = "x".repeat(4096);
+    seed_settled_messages(&mut db, &thread, 0..10, |_| &body)?;
+    // A held prompt keeps the queue identical as more settled runs are inserted.
+    db.db.execute(
+        "INSERT INTO run(id,thread_id,ordinal,status,queue_held)
+         VALUES('queued',?,30000,'queued',1)",
+        [&thread.0],
+    )?;
+    db.db.execute(
+        "INSERT INTO message(id,run_id,role,text) VALUES('queued','queued','user','Follow-up')",
+        [],
+    )?;
+
+    let expected = db.queued_messages(&thread)?;
+    assert_eq!(expected.len(), 1);
+    assert_eq!(expected[0].preview, "Follow-up");
+    for settled in [10, 30_000] {
+        if settled > 10 {
+            seed_settled_messages(&mut db, &thread, 10..settled, |_| &body)?;
+        }
+        assert_eq!(db.queued_messages(&thread)?, expected);
+        measure(
+            &format!("one queued prompt, {settled} settled runs"),
+            || {
+                black_box(db.queued_messages(&thread)?);
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "performance benchmark, run in isolation"]
 fn literal_history_search() -> Result<()> {
@@ -100,20 +159,9 @@ fn literal_history_search() -> Result<()> {
     let (mut db, thread) = open_conversation(directory.path())?;
     let text = "Build output: compiled dependencies and checked types.\n".repeat(80);
     let rare = format!("{text}\0Rare_% Tag");
-    let tx = db.db.transaction()?;
-    {
-        let mut run =
-            tx.prepare("INSERT INTO run(id,thread_id,ordinal,status) VALUES(?,?,?,'completed')")?;
-        let mut message =
-            tx.prepare("INSERT INTO message(id,run_id,role,text) VALUES(?,?,'assistant',?)")?;
-        for index in 0..RUNS {
-            let id = format!("run-{index}");
-            run.execute(params![id, thread.0, index])?;
-            let body = if index == RUNS / 2 { &rare } else { &text };
-            message.execute(params![id, id, body])?;
-        }
-    }
-    tx.commit()?;
+    seed_settled_messages(&mut db, &thread, 0..RUNS, |index| {
+        if index == RUNS / 2 { &rare } else { &text }
+    })?;
 
     for (label, query, expected) in [
         ("rare literal hit after NUL", "rArE_% TaG", 1),
