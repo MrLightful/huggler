@@ -922,6 +922,19 @@ impl Huggler {
             .access(|db| db.detail(thread, before, query, limit))
     }
 
+    /// Read up to 100 message previews and activity for the runs on that page.
+    /// Accepts the same search and cursor as `detail`.
+    pub fn history_with_activity(
+        &self,
+        thread: &ThreadId,
+        before: Option<&HistoryCursor>,
+        query: &str,
+        limit: usize,
+    ) -> Result<HistoryActivityPage> {
+        self.shared
+            .access(|db| db.history_with_activity(thread, before, query, limit))
+    }
+
     /// Check whether tool trace summaries may have changed after a conversation cursor.
     pub fn tool_traces_changed_since(&self, thread: &ThreadId, after: i64) -> Result<bool> {
         self.shared

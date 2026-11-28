@@ -634,6 +634,13 @@ pub struct HistoryPage {
     pub sequence: i64,
 }
 
+/// A history page and activity for the runs represented by its messages.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HistoryActivityPage {
+    pub history: HistoryPage,
+    pub activity: Vec<RunActivity>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ConversationDetail {
     #[serde(default)]

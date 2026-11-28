@@ -456,7 +456,7 @@ async fn bounded_history_and_retained_replay_match_the_reopened_snapshot() -> Re
         Err(Error::NotFound(_))
     ));
     assert!(matches!(
-        rt.detail(thread, Some(&old), "", 3),
+        rt.history_with_activity(thread, Some(&old), "", 3),
         Err(Error::HistoryChanged)
     ));
     let changed = rt.wait_for_change(thread, snapshot.cursor).await?;

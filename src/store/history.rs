@@ -347,6 +347,35 @@ impl Database {
         Ok(parts.concat())
     }
 
+    pub(crate) fn history_with_activity(
+        &self,
+        thread: &ThreadId,
+        before: Option<&HistoryCursor>,
+        query: &str,
+        limit: usize,
+    ) -> Result<HistoryActivityPage> {
+        let history = self.history(thread, before, query, limit)?;
+        let activity = self.history_activity(thread, &history, None)?;
+        Ok(HistoryActivityPage { history, activity })
+    }
+
+    fn history_activity(
+        &self,
+        thread: &ThreadId,
+        history: &HistoryPage,
+        extra_run: Option<&RunId>,
+    ) -> Result<Vec<RunActivity>> {
+        let mut runs: Vec<_> = history
+            .messages
+            .iter()
+            .map(|item| &item.message.run_id)
+            .chain(extra_run)
+            .collect();
+        runs.sort_unstable_by_key(|run| &run.0);
+        runs.dedup();
+        self.activity(thread, &runs)
+    }
+
     pub fn detail(
         &self,
         thread: &ThreadId,
@@ -392,25 +421,20 @@ impl Database {
             [&thread.0],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        let display_run = foreground_run.as_ref().or(latest_run.as_ref());
         let mut streaming_text = String::new();
         let mut command_items = Vec::new();
-        let mut runs: Vec<_> = history
-            .messages
-            .iter()
-            .map(|item| &item.message.run_id)
-            .collect();
-        if let Some(run) = foreground_run.as_ref().or(latest_run.as_ref()) {
+        if let Some(run) = display_run {
             if run.status == RunStatus::Running {
                 streaming_text = self.streaming_text(thread, &run.id)?;
             }
             command_items = self.command_items(thread, &run.id)?;
-            if before.is_none() {
-                runs.push(&run.id);
-            }
         }
-        runs.sort_unstable_by_key(|run| &run.0);
-        runs.dedup();
-        let activity = self.activity(thread, &runs)?;
+        let activity = self.history_activity(
+            thread,
+            &history,
+            display_run.filter(|_| before.is_none()).map(|run| &run.id),
+        )?;
         let native_children = self
             .db
             .prepare(
