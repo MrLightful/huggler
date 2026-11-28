@@ -25,9 +25,9 @@ pub(super) fn decode_message(r: &Row<'_>, text: String) -> rusqlite::Result<Mess
     })
 }
 
-const HISTORY_PREVIEW_BYTES: usize = 4096;
+pub(super) const HISTORY_PREVIEW_BYTES: usize = 4096;
 
-fn history_preview(bytes: &[u8], column: usize) -> rusqlite::Result<(&str, bool)> {
+pub(super) fn history_preview(bytes: &[u8], column: usize) -> rusqlite::Result<(&str, bool)> {
     let truncated = bytes.len() > HISTORY_PREVIEW_BYTES;
     let bytes = &bytes[..bytes.len().min(HISTORY_PREVIEW_BYTES)];
     let preview = match std::str::from_utf8(bytes) {
@@ -38,6 +38,16 @@ fn history_preview(bytes: &[u8], column: usize) -> rusqlite::Result<(&str, bool)
         Err(e) => return Err(rusqlite::Error::Utf8Error(column, e)),
     };
     Ok((preview, truncated))
+}
+
+pub(super) fn attachment_names(row: &Row<'_>, column: usize) -> rusqlite::Result<Vec<String>> {
+    serde_json::from_str(row.get_ref(column)?.as_str()?).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })
 }
 
 impl Database {
@@ -275,15 +285,7 @@ impl Database {
                                 Some(MessageFiles {
                                     caption: caption.to_owned(),
                                     truncated,
-                                    names: serde_json::from_str(r.get_ref(6)?.as_str()?).map_err(
-                                        |e| {
-                                            rusqlite::Error::FromSqlConversionFailure(
-                                                6,
-                                                rusqlite::types::Type::Text,
-                                                Box::new(e),
-                                            )
-                                        },
-                                    )?,
+                                    names: attachment_names(r, 6)?,
                                 })
                             }
                             None => None,

@@ -1393,6 +1393,15 @@ async fn mixed_attachments_survive_a_held_queue_and_reach_the_provider() -> Resu
     let rt = Huggler::open(reopen).await?;
     assert_eq!(rt.dispatch(queue)?, receipt);
     let message = receipt.message_id.as_ref().unwrap();
+    let queue = rt.queued_messages(&thread)?;
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].message_id, *message);
+    assert!(queue[0].preview.is_empty());
+    assert!(!queue[0].truncated);
+    assert_eq!(
+        queue[0].attachment_names.iter().collect::<Vec<_>>(),
+        files.iter().map(|file| &file.name).collect::<Vec<_>>()
+    );
     let row = rt
         .detail(&thread, None, "report.pdf", 8)?
         .history

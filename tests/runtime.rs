@@ -382,6 +382,36 @@ async fn bounded_history_and_retained_replay_match_the_reopened_snapshot() -> Re
             }],
         },
     ))?;
+    let queued = rt.queued_messages(thread)?;
+    assert_eq!(queued.len(), 70);
+    assert_eq!(queued[0].preview, "q0");
+    assert_eq!(queued[12].preview.len(), 4095);
+    assert!(queued[12].truncated);
+    let attached_queue_item = &queued[69];
+    assert_eq!(
+        Some(&attached_queue_item.message_id),
+        with_file.message_id.as_ref()
+    );
+    assert_eq!(attached_queue_item.attachment_names, ["empty.txt"]);
+    assert_eq!(attached_queue_item.preview, queued[12].preview);
+    assert!(attached_queue_item.truncated);
+    let moved = command(
+        "move".into(),
+        Action::MoveQueued {
+            run: queued[69].run_id.clone(),
+            before: Some(queued[0].run_id.clone()),
+        },
+    );
+    rt.dispatch(moved)?;
+    assert_eq!(rt.queued_messages(thread)?[0], queued[69]);
+    rt.dispatch(command(
+        "move-back".into(),
+        Action::MoveQueued {
+            run: queued[69].run_id.clone(),
+            before: None,
+        },
+    ))?;
+    assert_eq!(rt.queued_messages(thread)?, queued);
     let attached = rt
         .detail(thread, None, "", 1)?
         .history
@@ -411,6 +441,11 @@ async fn bounded_history_and_retained_replay_match_the_reopened_snapshot() -> Re
         },
     );
     let receipt = rt.dispatch(edited.clone())?;
+    let queued = rt.queued_messages(thread)?;
+    let edited_queue_item = queued.last().unwrap();
+    assert_eq!(edited_queue_item.preview, "edited");
+    assert!(edited_queue_item.attachment_names.is_empty());
+    assert!(!edited_queue_item.truncated);
     assert!(
         rt.detail(thread, None, "", 1)?.history.messages[0]
             .files

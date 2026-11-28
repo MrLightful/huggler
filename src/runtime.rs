@@ -904,6 +904,11 @@ impl Huggler {
         self.shared.access(|db| db.read(id))
     }
 
+    /// Read queued user messages in delivery order, including held messages.
+    pub fn queued_messages(&self, thread: &ThreadId) -> Result<Vec<QueuedMessage>> {
+        self.shared.access(|db| db.queued_messages(thread))
+    }
+
     /// Read up to 100 message previews, applying an optional ASCII case-insensitive literal search.
     /// A change to the conversation invalidates its history cursor.
     pub fn detail(

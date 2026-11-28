@@ -85,3 +85,35 @@ pub(super) fn move_before(
     }
     Ok(events)
 }
+
+impl Database {
+    pub(crate) fn queued_messages(&self, thread: &ThreadId) -> Result<Vec<QueuedMessage>> {
+        self.thread_position(thread)?;
+        // Start from the partial queue index so the read never walks settled runs.
+        let mut statement = self.db.prepare_cached(
+            "SELECT r.id,m.id,coalesce(substr(CAST(coalesce(m.attachment_caption,m.text) AS BLOB),1,?2),x''),
+                (SELECT json_group_array(name ORDER BY position) FROM message_attachment
+                 WHERE message_id=m.id)
+             FROM run r INDEXED BY queued_thread CROSS JOIN message m ON m.run_id=r.id
+             WHERE r.thread_id=?1 AND r.status='queued' AND m.role='user'
+             ORDER BY coalesce(r.delivery_slot,r.ordinal),m.rowid",
+        )?;
+        let messages = statement
+            .query_map(
+                params![thread.0, history::HISTORY_PREVIEW_BYTES as i64 + 1],
+                |row| {
+                    let (preview, truncated) =
+                        history::history_preview(row.get_ref(2)?.as_blob()?, 2)?;
+                    Ok(QueuedMessage {
+                        run_id: RunId(row.get(0)?),
+                        message_id: MessageId(row.get(1)?),
+                        preview: preview.into(),
+                        truncated,
+                        attachment_names: history::attachment_names(row, 3)?,
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(messages)
+    }
+}
