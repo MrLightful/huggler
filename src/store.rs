@@ -2,6 +2,8 @@ mod activity;
 mod application;
 #[cfg(feature = "application")]
 mod automation;
+#[cfg(test)]
+mod benchmarks;
 mod checkpoints;
 mod command_output;
 mod context;
@@ -453,6 +455,7 @@ impl Database {
             Sha256::digest(database_path.as_os_str().as_encoded_bytes())
         ));
         let mut db = Connection::open(database_path)?;
+        history::register_search(&db)?;
         db.execute_batch(
             "PRAGMA foreign_keys=OFF; PRAGMA journal_mode=WAL; PRAGMA temp_store=MEMORY;",
         )?;

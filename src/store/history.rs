@@ -1,5 +1,29 @@
 use super::*;
 
+pub(super) fn register_search(db: &Connection) -> rusqlite::Result<()> {
+    use rusqlite::functions::FunctionFlags;
+
+    db.create_scalar_function(
+        "history_contains",
+        2,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_DIRECTONLY,
+        |args| {
+            let bytes = |index| {
+                let value = args.get_raw(index);
+                value.as_bytes().map_err(|_| {
+                    rusqlite::Error::InvalidFunctionParameterType(index, value.data_type())
+                })
+            };
+            let (haystack, lowercase_needle) = (bytes(0)?, bytes(1)?);
+            // Match bytes so embedded NUL and non-ASCII bytes keep their literal meaning.
+            Ok(lowercase_needle.len() <= haystack.len()
+                && memchr::memmem::find(&haystack.to_ascii_lowercase(), lowercase_needle).is_some())
+        },
+    )
+}
+
 pub(super) fn message_row(r: &Row<'_>) -> rusqlite::Result<Message> {
     decode_message(r, r.get(3)?)
 }
@@ -25,9 +49,9 @@ pub(super) fn decode_message(r: &Row<'_>, text: String) -> rusqlite::Result<Mess
     })
 }
 
-const HISTORY_PREVIEW_BYTES: usize = 4096;
+pub(super) const HISTORY_PREVIEW_BYTES: usize = 4096;
 
-fn history_preview(bytes: &[u8], column: usize) -> rusqlite::Result<(&str, bool)> {
+pub(super) fn history_preview(bytes: &[u8], column: usize) -> rusqlite::Result<(&str, bool)> {
     let truncated = bytes.len() > HISTORY_PREVIEW_BYTES;
     let bytes = &bytes[..bytes.len().min(HISTORY_PREVIEW_BYTES)];
     let preview = match std::str::from_utf8(bytes) {
@@ -38,6 +62,16 @@ fn history_preview(bytes: &[u8], column: usize) -> rusqlite::Result<(&str, bool)
         Err(e) => return Err(rusqlite::Error::Utf8Error(column, e)),
     };
     Ok((preview, truncated))
+}
+
+pub(super) fn attachment_names(row: &Row<'_>, column: usize) -> rusqlite::Result<Vec<String>> {
+    serde_json::from_str(row.get_ref(column)?.as_str()?).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })
 }
 
 impl Database {
@@ -250,7 +284,7 @@ impl Database {
              FROM run r CROSS JOIN message m ON m.run_id=r.id WHERE r.thread_id=?1
              AND coalesce(r.delivery_slot,r.ordinal)<=?2
              AND (coalesce(r.delivery_slot,r.ordinal),m.rowid)<(?2,?3)
-             AND (?4='' OR instr(CAST(lower(m.text) AS BLOB),CAST(lower(?4) AS BLOB))>0)
+             AND (?4='' OR history_contains(m.text,lower(?4)))
              ORDER BY coalesce(r.delivery_slot,r.ordinal) DESC,m.rowid DESC LIMIT ?5",
         )?;
         let mut messages = stmt
@@ -275,15 +309,7 @@ impl Database {
                                 Some(MessageFiles {
                                     caption: caption.to_owned(),
                                     truncated,
-                                    names: serde_json::from_str(r.get_ref(6)?.as_str()?).map_err(
-                                        |e| {
-                                            rusqlite::Error::FromSqlConversionFailure(
-                                                6,
-                                                rusqlite::types::Type::Text,
-                                                Box::new(e),
-                                            )
-                                        },
-                                    )?,
+                                    names: attachment_names(r, 6)?,
                                 })
                             }
                             None => None,
@@ -345,6 +371,35 @@ impl Database {
         Ok(parts.concat())
     }
 
+    pub(crate) fn history_with_activity(
+        &self,
+        thread: &ThreadId,
+        before: Option<&HistoryCursor>,
+        query: &str,
+        limit: usize,
+    ) -> Result<HistoryActivityPage> {
+        let history = self.history(thread, before, query, limit)?;
+        let activity = self.history_activity(thread, &history, None)?;
+        Ok(HistoryActivityPage { history, activity })
+    }
+
+    fn history_activity(
+        &self,
+        thread: &ThreadId,
+        history: &HistoryPage,
+        extra_run: Option<&RunId>,
+    ) -> Result<Vec<RunActivity>> {
+        let mut runs: Vec<_> = history
+            .messages
+            .iter()
+            .map(|item| &item.message.run_id)
+            .chain(extra_run)
+            .collect();
+        runs.sort_unstable_by_key(|run| &run.0);
+        runs.dedup();
+        self.activity(thread, &runs)
+    }
+
     pub fn detail(
         &self,
         thread: &ThreadId,
@@ -390,25 +445,20 @@ impl Database {
             [&thread.0],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        let display_run = foreground_run.as_ref().or(latest_run.as_ref());
         let mut streaming_text = String::new();
         let mut command_items = Vec::new();
-        let mut runs: Vec<_> = history
-            .messages
-            .iter()
-            .map(|item| &item.message.run_id)
-            .collect();
-        if let Some(run) = foreground_run.as_ref().or(latest_run.as_ref()) {
+        if let Some(run) = display_run {
             if run.status == RunStatus::Running {
                 streaming_text = self.streaming_text(thread, &run.id)?;
             }
             command_items = self.command_items(thread, &run.id)?;
-            if before.is_none() {
-                runs.push(&run.id);
-            }
         }
-        runs.sort_unstable_by_key(|run| &run.0);
-        runs.dedup();
-        let activity = self.activity(thread, &runs)?;
+        let activity = self.history_activity(
+            thread,
+            &history,
+            display_run.filter(|_| before.is_none()).map(|run| &run.id),
+        )?;
         let native_children = self
             .db
             .prepare(

@@ -904,6 +904,11 @@ impl Huggler {
         self.shared.access(|db| db.read(id))
     }
 
+    /// Read queued user messages in delivery order, including held messages.
+    pub fn queued_messages(&self, thread: &ThreadId) -> Result<Vec<QueuedMessage>> {
+        self.shared.access(|db| db.queued_messages(thread))
+    }
+
     /// Capture the current name and its revision before scheduling title generation.
     pub fn thread_title(&self, thread: &ThreadId) -> Result<crate::ThreadTitle> {
         self.shared.access(|db| db.thread_title(thread))
@@ -941,6 +946,19 @@ impl Huggler {
     ) -> Result<ConversationDetail> {
         self.shared
             .access(|db| db.detail(thread, before, query, limit))
+    }
+
+    /// Read up to 100 message previews and activity for the runs on that page.
+    /// Accepts the same search and cursor as `detail`.
+    pub fn history_with_activity(
+        &self,
+        thread: &ThreadId,
+        before: Option<&HistoryCursor>,
+        query: &str,
+        limit: usize,
+    ) -> Result<HistoryActivityPage> {
+        self.shared
+            .access(|db| db.history_with_activity(thread, before, query, limit))
     }
 
     /// Check whether tool trace summaries may have changed after a conversation cursor.

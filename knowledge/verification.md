@@ -26,6 +26,29 @@ cargo test --locked --test provider_instances pi_extension_calls_scoped_tool -- 
 cargo test --locked --features application --test host_services chromium_capture -- --ignored --exact
 ```
 
+## Benchmark conversation reads
+
+Run the synthetic live activity fixtures individually. Each benchmark reports the median of 11 reads after warm-up. The fixtures use temporary state and exercise the same detail query as the Rust runtime.
+
+```sh
+cargo test --locked --lib store::benchmarks::live_activity_typical -- --ignored --exact --nocapture
+cargo test --locked --lib store::benchmarks::live_activity_payload_heavy -- --ignored --exact --nocapture
+```
+
+For peak process memory, use the test executable path printed by `cargo test --locked --lib --no-run`. Run the executable directly with `store::benchmarks::live_activity_payload_heavy --ignored --exact --nocapture` under `/usr/bin/time -l` on macOS or `/usr/bin/time -v` on Linux. Peak memory includes fixture setup. Use the same Rust build profile when comparing results.
+
+The queue benchmark reads the same held prompt with 10 and 30,000 settled runs.
+
+```sh
+cargo test --locked --release --lib store::benchmarks::queued_messages_with_settled_history -- --ignored --exact --nocapture
+```
+
+The literal history-search benchmark uses 10,000 messages of roughly 4 KiB each. It reports separate medians for a rare literal match after a NUL byte, a missing literal, and a missing search term with a common prefix.
+
+```sh
+cargo test --locked --release --lib store::benchmarks::literal_history_search -- --ignored --exact --nocapture
+```
+
 ## Verify language packages
 
 Run the installed consumer for the binding you changed. The packaging guides cover prerequisites, distribution artifacts, and fixture coverage. [Python release wheels](python-sdk.md#build-and-test-from-a-checkout) · [TypeScript tarballs](typescript-sdk.md#build-and-test-from-a-checkout)
