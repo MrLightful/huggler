@@ -2,6 +2,8 @@ mod activity;
 mod application;
 #[cfg(feature = "application")]
 mod automation;
+#[cfg(test)]
+mod benchmarks;
 mod checkpoints;
 mod command_output;
 mod context;
