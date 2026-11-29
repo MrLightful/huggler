@@ -68,6 +68,21 @@ async fn host_can_opt_in_to_title_generation_without_overwriting_a_newer_title()
     .await?
     .expect("suggested title");
     assert_eq!(title, "Investigate login retries on slow connections");
+    for suffix in ["🇯🇵🇰🇷", "e\u{0301}"] {
+        let context = format!("Check title truncation: {suffix}");
+        let truncated = generate_conversation_title(
+            &instance,
+            runtime.output(),
+            &root,
+            Some("title-model"),
+            ConversationTitleRequest {
+                context: &context,
+                ..request
+            },
+        )
+        .await?;
+        assert_eq!(truncated, Some(format!("{}...", "a".repeat(116))));
+    }
     assert_eq!(runtime.read(&thread)?.name, seed);
     assert!(runtime.set_thread_title_if_current(&original, &title)?);
     let event = tokio::time::timeout(std::time::Duration::from_secs(2), events.next())
