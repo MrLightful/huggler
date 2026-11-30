@@ -5,6 +5,8 @@ apps/server/src/orchestration-v2/
 apps/server/src/provider/
 apps/server/src/persistence/
 apps/server/src/mcp/
+apps/server/src/milestones/
+apps/server/src/workflows/
 apps/server/src/auth/
 apps/server/src/server.ts
 apps/server/src/serverRuntimeStartup.ts
@@ -25,6 +27,8 @@ packages/client-runtime/src/state/
 packages/client-runtime/src/rpc/
 packages/client-runtime/src/operations/
 evals/mcp-tool-use/
+evals/workflow-authoring/
+skills/t3-workflows/
 docs/orchestration-v2/
 
 # [Host integrations]
@@ -32,6 +36,7 @@ apps/server/src/background/
 apps/server/src/checkpointing/
 apps/server/src/device/
 apps/server/src/environment/
+apps/server/src/feedback/
 apps/server/src/git/
 apps/server/src/guest/
 apps/server/src/htmlRender/

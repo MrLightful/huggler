@@ -417,7 +417,7 @@ mod tests {
             &run,
             Update::Finalizing("Checked the patch".into()),
         )?;
-        db.finish(&thread, &run, Ok(()))?;
+        db.finish(&thread, &run, Ok(()), false)?;
         let settled = db.detail(&thread, None, "", 32)?;
         let saved = &settled.activity[0];
         assert_eq!(saved.status, RunStatus::Completed);

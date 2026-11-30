@@ -96,13 +96,13 @@ pub(super) fn save_fork(
 }
 
 pub(super) fn prepare(tx: &Transaction, id: &RunId, scope: &str, turn: &mut Turn) -> Result<()> {
-    if turn.resume.is_some() {
-        return Ok(());
-    }
     let mut stmt=tx.prepare("SELECT f.context,f.native_thread,f.native_turn,f.native_scope FROM context_fork f JOIN run r ON r.thread_id=f.thread_id WHERE r.id=?")?;
     let mut rows = stmt.query([&id.0])?;
     if let Some(row) = rows.next()? {
         if let Some(parent) = row.get::<_, Option<String>>(1)? {
+            if turn.resume.is_some() {
+                return Ok(());
+            }
             if row.get::<_, String>(3)? != scope {
                 return Err(Error::Invalid(
                     "restore the source instance configuration to fork".into(),

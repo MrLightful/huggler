@@ -99,9 +99,6 @@ impl Database {
 
 /// A file import copies the most recent visible context on the first send.
 pub(super) fn prepare(tx: &Transaction, run: &RunId, turn: &mut Turn) -> Result<()> {
-    if turn.resume.is_some() {
-        return Ok(());
-    }
     if let Some((thread, through)) = tx
         .query_row(
             "SELECT i.thread_id,i.through_run FROM imported_history i

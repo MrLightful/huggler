@@ -7,7 +7,7 @@ use crate::{
         *,
     },
     providers::{
-        ChildInterrupt, Control,
+        ChildInterrupt, Control, RunStop,
         claude_agent::{self, ClaudeAgentOptions},
         codex::{self, CodexOptions},
     },
@@ -124,7 +124,7 @@ pub(crate) struct Shared {
     handle: Handle,
     workers: Mutex<Option<JoinSet<()>>>,
     db: Mutex<Option<Database>>,
-    run_stops: Mutex<HashMap<RunId, watch::Sender<bool>>>,
+    run_stops: Mutex<HashMap<RunId, watch::Sender<RunStop>>>,
     controls: Mutex<HashMap<(ThreadId, RunId), mpsc::UnboundedSender<Control>>>,
     decisions: Mutex<HashMap<RunId, mpsc::UnboundedSender<(RequestId, String)>>>,
     fault: Mutex<Option<String>>,
@@ -256,16 +256,22 @@ impl Shared {
     ) -> Result<DelegatedTask> {
         self.schedule(|db| {
             let (task, runs) = db.cancel_task(token, id, key)?;
-            self.stop_runs(&runs);
+            self.stop_runs(runs.into_iter().map(|run| (run, RunStop::Cancel)));
             Ok((task, None))
         })
     }
 
-    fn stop_runs(&self, runs: &[RunId]) {
+    fn stop_runs(&self, runs: impl IntoIterator<Item = (RunId, RunStop)>) {
         let stops = self.run_stops.lock().unwrap();
-        for id in runs {
-            if let Some(stop) = stops.get(id) {
-                stop.send_replace(true);
+        for (id, reason) in runs {
+            if let Some(stop) = stops.get(&id) {
+                stop.send_if_modified(|current| {
+                    if *current == RunStop::Cancel || *current == reason {
+                        return false;
+                    }
+                    *current = reason;
+                    true
+                });
             }
         }
     }
@@ -283,14 +289,14 @@ impl Shared {
             if terminal.is_none()
                 && let Some(stop) = self.run_stops.lock().unwrap().get(run)
             {
-                stop.send_replace(true);
+                stop.send_replace(RunStop::Cancel);
             }
             Ok((terminal, None))
         })
     }
 
     fn spawn(self: &Arc<Self>, workers: &mut JoinSet<()>, thread: ThreadId, run: RunId) {
-        let (stop, stopped) = watch::channel(false);
+        let (stop, stopped) = watch::channel(RunStop::Running);
         self.run_stops.lock().unwrap().insert(run.clone(), stop);
         let shared = self.clone();
         workers.spawn_on(
@@ -299,11 +305,19 @@ impl Shared {
         );
     }
 
-    async fn work(self: Arc<Self>, thread: ThreadId, run: RunId, stopped: watch::Receiver<bool>) {
-        let result = self.execute(&thread, &run, stopped).await;
+    async fn work(
+        self: Arc<Self>,
+        thread: ThreadId,
+        run: RunId,
+        stopped: watch::Receiver<RunStop>,
+    ) {
+        let mut prompt_dropped = false;
+        let result = self
+            .execute(&thread, &run, stopped, &mut prompt_dropped)
+            .await;
         self.run_stops.lock().unwrap().remove(&run);
         let limited = matches!(result, Err(Error::UsageLimit { .. }));
-        if let Err(error) = self.advance(|db| db.finish(&thread, &run, result)) {
+        if let Err(error) = self.advance(|db| db.finish(&thread, &run, result, prompt_dropped)) {
             *self.fault.lock().unwrap() = Some(error.to_string());
             self.changed.send_replace(());
         } else if limited {
@@ -351,7 +365,8 @@ impl Shared {
         self: &Arc<Self>,
         thread: &ThreadId,
         run: &RunId,
-        stopped: watch::Receiver<bool>,
+        stopped: watch::Receiver<RunStop>,
+        prompt_dropped: &mut bool,
     ) -> Result<()> {
         if let Some(worktree) = self.access(|db| db.worktree(thread))? {
             let worktree = tokio::task::spawn_blocking(move || {
@@ -414,7 +429,15 @@ impl Shared {
             .ok_or_else(|| Error::NotFound(format!("provider instance {}", turn.instance)))?;
         let result = match turn.provider {
             Provider::Codex => {
-                codex::execute(instance, turn, stopped, update, permissions, controls).await
+                codex::execute(
+                    instance,
+                    turn,
+                    (stopped, prompt_dropped),
+                    update,
+                    permissions,
+                    controls,
+                )
+                .await
             }
             Provider::Pi => crate::providers::pi::execute(instance, turn, stopped, update).await,
             Provider::Muse => {
@@ -575,7 +598,7 @@ impl Huggler {
     pub fn dispatch(&self, command: Command) -> Result<Receipt> {
         self.shared.schedule(|db| {
             let (receipt, work) = db.dispatch(&command)?;
-            self.shared.stop_runs(&work.stop);
+            self.shared.stop_runs(work.stop);
             if let Some((run, text)) = work.steer {
                 let sent = self
                     .shared
@@ -638,7 +661,8 @@ impl Huggler {
         })
     }
     /// Request interruption of current work on the thread and its owned descendants.
-    /// Observe worker outcomes with `wait` or `subscribe`.
+    /// A Codex prompt confirmed undelivered can return to this thread's held queue.
+    /// Use `subscribe` to observe the queue transition and `wait` for terminal outcomes.
     pub fn stop_thread(&self, id: CommandId, thread: ThreadId) -> Result<Receipt> {
         self.dispatch(Command {
             id,
@@ -1161,7 +1185,7 @@ impl Huggler {
             let _db = self.shared.db.lock().unwrap();
             self.shared.stop.send_replace(true);
             for stop in self.shared.run_stops.lock().unwrap().values() {
-                stop.send_replace(true);
+                stop.send_replace(RunStop::Cancel);
             }
         }
         self.shared.changed.send_replace(());

@@ -8,13 +8,13 @@ from pathlib import Path
 import subprocess
 import sys
 
-DOCS = Path(__file__).resolve().parents[1] / "docs"
+KNOWLEDGE = Path(__file__).resolve().parents[1] / "knowledge"
 SUPPORTING = "Supporting changes"
 
 
 def read_sections():
     sections = {}
-    for line in (DOCS / "upstream-watch.paths").read_text().splitlines():
+    for line in (KNOWLEDGE / "upstream-watch.paths").read_text().splitlines():
         line = line.strip()
         if line.startswith("# [") and line.endswith("]"):
             name = line[3:-1]
@@ -39,7 +39,7 @@ def main():
     parser.add_argument("--to", default="origin/main", help="candidate revision (default: origin/main)")
     parser.add_argument("--all", action="store_true", help="include supporting file paths and all other repo changes")
     args = parser.parse_args()
-    state = json.loads((DOCS / "upstream-review.json").read_text())
+    state = json.loads((KNOWLEDGE / "upstream-review.json").read_text())
     repo = args.repo
 
     def git(*arguments):

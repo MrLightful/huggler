@@ -1,6 +1,11 @@
 use super::*;
 
 pub(super) fn set_queue_hold(tx: &Transaction, thread: &ThreadId, hold: bool) -> Result<()> {
+    tx.execute(
+        "UPDATE turn_effect SET stop_hold=?1 WHERE stop_hold IS NOT NULL
+         AND run_id IN (SELECT id FROM run WHERE thread_id=?2)",
+        params![hold, thread.0],
+    )?;
     let changed = tx
         .prepare(
             "UPDATE run SET queue_held=?1 WHERE thread_id=?2 AND status='queued' AND queue_held<>?1
@@ -18,13 +23,31 @@ pub(super) fn stop_thread(
     output: &crate::AgentOutput,
     tx: &Transaction,
     root: &ThreadId,
-) -> Result<Vec<RunId>> {
+) -> Result<Vec<(RunId, RunStop)>> {
     let mut stops = Vec::new();
     let reason = output.text.label("Stopped by the host");
     let cancelled = output.text.label("task cancelled");
     for thread in tasks::subtree(tx, root)? {
         tx.execute("DELETE FROM usage_recovery WHERE thread_id=?", [&thread.0])?;
         set_queue_hold(tx, &thread, true)?;
+        if &thread == root {
+            tx.execute(
+                "UPDATE turn_effect SET stop_hold=1 WHERE run_id IN (
+                    SELECT r.id FROM run r JOIN thread t ON t.id=r.thread_id
+                    JOIN message m ON m.run_id=r.id AND m.role='user'
+                    WHERE r.thread_id=?1 AND t.provider='codex'
+                    AND r.status IN ('starting','running') AND NOT r.stop_requested
+                    AND r.task_id IS NULL AND m.origin IS NULL
+                )",
+                [&thread.0],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE turn_effect SET stop_hold=NULL WHERE stop_hold IS NOT NULL
+                 AND run_id IN (SELECT id FROM run WHERE thread_id=?)",
+                [&thread.0],
+            )?;
+        }
         if &thread != root {
             tasks::dispose(tx, &thread, None, &cancelled)?;
         }
@@ -42,11 +65,14 @@ pub(super) fn stop_thread(
              WHERE thread_id=?2 AND stop_requested=0 AND
                (status IN ('starting','running','waiting') OR
                 id IN (SELECT run_id FROM native_child WHERE active))
-             RETURNING id",
+             RETURNING id, EXISTS(SELECT 1 FROM turn_effect WHERE run_id=run.id AND stop_hold IS NOT NULL)",
             )?
-            .query_map(params![reason, thread.0], |r| Ok(RunId(r.get(0)?)))?
+            .query_map(params![reason, thread.0], |r| {
+                let stop = if r.get(1)? { RunStop::Hold } else { RunStop::Cancel };
+                Ok((RunId(r.get(0)?), stop))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        for run in &runs {
+        for (run, _) in &runs {
             event(
                 tx,
                 &thread,
@@ -58,6 +84,36 @@ pub(super) fn stop_thread(
         stops.extend(runs);
     }
     Ok(stops)
+}
+
+pub(super) fn requeue_dropped_prompt(
+    tx: &Transaction,
+    thread: &ThreadId,
+    run: &RunId,
+) -> Result<bool> {
+    let retried = tx.execute(
+        "UPDATE run SET status='queued', queue_held=(SELECT stop_hold FROM turn_effect WHERE run_id=?1),
+             stop_requested=0, stop_reason=NULL, native_turn=NULL, started_at_ms=NULL
+         WHERE id=?1 AND thread_id=?2 AND status IN ('starting','running') AND stop_requested
+         AND EXISTS(SELECT 1 FROM turn_effect WHERE run_id=?1 AND stop_hold IS NOT NULL)",
+        params![run.0, thread.0],
+    )?;
+    if retried == 0 {
+        return Ok(false);
+    }
+    tx.execute(
+        "INSERT INTO app_context(thread,content)
+         SELECT ?1,submitted_app_context FROM turn_effect WHERE run_id=?2 AND submitted_app_context IS NOT NULL
+         ON CONFLICT(thread) DO NOTHING",
+        params![thread.0, run.0],
+    )?;
+    tx.execute(
+        "UPDATE turn_effect SET state='pending',fresh_session=0,durable_launch=1,
+             stop_hold=NULL,submitted_app_context=NULL WHERE run_id=?",
+        [&run.0],
+    )?;
+    run_event(tx, thread, run)?;
+    Ok(true)
 }
 
 impl Database {
@@ -113,6 +169,10 @@ impl Database {
             return Err(Error::Invalid("run is not interruptible".into()));
         }
         let message = self.output.text.interrupted_by_agent(reason);
+        tx.execute(
+            "UPDATE turn_effect SET stop_hold=NULL WHERE run_id=?",
+            [&run.0],
+        )?;
         if tx.execute(
             "UPDATE run SET stop_requested=1,stop_reason=? WHERE id=? AND stop_requested=0",
             params![message, run.0],
@@ -177,6 +237,44 @@ mod tests {
         db.update(thread, run, Update::Finalizing(answer.into()))
     }
 
+    #[cfg(feature = "application")]
+    #[test]
+    fn dropped_codex_prompt_restores_app_context_without_replacing_a_newer_approval() -> Result<()>
+    {
+        for newer in [None, Some("replacement context")] {
+            let dir = tempfile::tempdir()?;
+            let (mut db, thread, run) = start_reviewer(dir.path())?;
+            db.set_app_context(&thread, "original context")?;
+            let first = db.claim(&run)?;
+            assert!(first.has_app_context && first.text.contains("original context"));
+            db.update(
+                &thread,
+                &run,
+                Update::Bound(NativeThreadId("native".into())),
+            )?;
+            db.update(&thread, &run, Update::SubmittingAppContext)?;
+            if let Some(context) = newer {
+                db.set_app_context(&thread, context)?;
+            }
+            db.dispatch(&Command {
+                id: CommandId("stop".into()),
+                thread_id: thread.clone(),
+                action: Action::StopThread,
+            })?;
+            db.finish(&thread, &run, Err(Error::Interrupted), true)?;
+            db.dispatch(&Command {
+                id: CommandId("resume".into()),
+                thread_id: thread.clone(),
+                action: Action::ResumeQueue,
+            })?;
+            let retry = db.claim(&run)?;
+            assert_eq!(retry.resume, Some(NativeThreadId("native".into())));
+            assert!(retry.text.contains(newer.unwrap_or("original context")));
+            assert_eq!(retry.text.contains("original context"), newer.is_none());
+        }
+        Ok(())
+    }
+
     #[test]
     fn stop_thread_preserves_committed_and_disposed_followup_results() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -185,7 +283,7 @@ mod tests {
         let original = delegate_review(&mut db, &token)?;
         let child = &original.child_thread_id;
         finalize(&mut db, child, &original.child_run_id, "Original review")?;
-        db.finish(child, &original.child_run_id, Ok(()))?;
+        db.finish(child, &original.child_run_id, Ok(()), false)?;
         assert!(db.ready_jobs()?.is_empty());
         db.task_status(&token, &original.task_id)?;
 
@@ -197,8 +295,8 @@ mod tests {
             thread_id: parent.clone(),
             action: Action::StopThread,
         })?;
-        db.finish(child, &first.run_id, Err(Error::Interrupted))?;
-        db.finish(&parent, &parent_run, Err(Error::Interrupted))?;
+        db.finish(child, &first.run_id, Err(Error::Interrupted), false)?;
+        db.finish(&parent, &parent_run, Err(Error::Interrupted), false)?;
         assert!(db.ready_jobs()?.is_empty());
         let tasks = db.read(&parent)?.tasks;
         assert_eq!(tasks.len(), 3);
@@ -220,7 +318,7 @@ mod tests {
         })?;
         assert_eq!(work.start, [(child.clone(), second.run_id.clone())]);
         finalize(&mut db, child, &second.run_id, "Second answer")?;
-        db.finish(child, &second.run_id, Ok(()))?;
+        db.finish(child, &second.run_id, Ok(()), false)?;
         assert!(db.ready_jobs()?.is_empty());
         assert_eq!(
             db.read(child)?.messages.last().unwrap().text,
@@ -240,7 +338,7 @@ mod tests {
         let leaf = delegate_review(&mut db, &middle_token)?;
         let child = &leaf.child_thread_id;
         finalize(&mut db, child, &leaf.child_run_id, "Reviewed")?;
-        db.finish(child, &leaf.child_run_id, Ok(()))?;
+        db.finish(child, &leaf.child_run_id, Ok(()), false)?;
         assert!(db.ready_jobs()?.is_empty());
         db.task_status(&middle_token, &leaf.task_id)?;
 
@@ -252,12 +350,12 @@ mod tests {
             action: Action::StopThread,
         };
         db.dispatch(&stop("stop leaf", child))?;
-        db.finish(child, &active.run_id, Err(Error::Interrupted))?;
+        db.finish(child, &active.run_id, Err(Error::Interrupted), false)?;
         let parent = &middle.child_thread_id;
         finalize(&mut db, parent, &middle.child_run_id, "Report")?;
-        db.finish(parent, &middle.child_run_id, Ok(()))?;
+        db.finish(parent, &middle.child_run_id, Ok(()), false)?;
         finalize(&mut db, &root, &root_run, "Waiting for report")?;
-        db.finish(&root, &root_run, Ok(()))?;
+        db.finish(&root, &root_run, Ok(()), false)?;
         assert!(db.ready_jobs()?.is_empty());
         assert!(db.read(&root)?.tasks[0].result_run_id.is_none());
 
@@ -289,11 +387,11 @@ mod tests {
         };
         let (second, _) = db.send_peer(&token, target, "second", "First revision")?;
         let (_, work) = db.dispatch(&command("stop", Action::StopThread))?;
-        assert_eq!(work.stop, std::slice::from_ref(first));
+        assert_eq!(work.stop, [(first.clone(), RunStop::Cancel)]);
         assert!(matches!(db.claim(first), Err(Error::Interrupted)));
         let (third, _) = db.send_peer(&token, target, "third", "Second revision")?;
         assert!(db.find_run(target, &third.run_id)?.queue_held);
-        db.finish(target, first, Err(Error::Interrupted))?;
+        db.finish(target, first, Err(Error::Interrupted), false)?;
         assert!(db.ready_jobs()?.is_empty());
         let stopped = db.find_run(target, first)?;
         assert_eq!(stopped.status, RunStatus::Interrupted);
@@ -306,7 +404,7 @@ mod tests {
         db.claim(&nudge.run_id)?;
         db.update(target, &nudge.run_id, Update::Started(None))?;
         db.update(target, &nudge.run_id, Update::Finalizing("Reply".into()))?;
-        db.finish(target, &nudge.run_id, Ok(()))?;
+        db.finish(target, &nudge.run_id, Ok(()), false)?;
         assert!(db.ready_jobs()?.is_empty());
         assert!(db.find_run(target, &second.run_id)?.queue_held);
 
@@ -325,7 +423,7 @@ mod tests {
                 Err(Error::Interrupted)
             ));
         }
-        db.finish(target, first, Ok(()))?;
+        db.finish(target, first, Ok(()), false)?;
         assert!(db.ready_jobs()?.is_empty());
         assert_eq!(db.read(target)?.cursor, cursor);
         assert_eq!(db.find_run(target, first)?, stopped);
@@ -343,7 +441,7 @@ mod tests {
             &second.run_id,
             Update::Finalizing("Revision".into()),
         )?;
-        db.finish(target, &second.run_id, Ok(()))?;
+        db.finish(target, &second.run_id, Ok(()), false)?;
         assert_eq!(db.ready_jobs()?, [(target.clone(), third.run_id)]);
         Ok(())
     }
