@@ -40,7 +40,11 @@ for line in sys.stdin:
             with log.open("a") as writer:
                 writer.write(json.dumps(params["input"][0]["text"]) + "\n")
             turn = f"turn-{len(log.read_text().splitlines())}"
-            result = {"turn": {"id": turn, "status": "inProgress", "items": []}}
+            started = {"id": turn, "status": "inProgress", "items": [], "itemsView": "notLoaded"}
+            notify("turn/started", turn=started)
+            result = {"turn": started}
+            if first and scenario == "compacted":
+                notify("item/started", turnId=turn, item={"type": "contextCompaction"})
             if not first:
                 notify("item/completed", turnId=turn, item={
                     "type": "agentMessage", "text": "Completed after resume",
@@ -58,9 +62,30 @@ for line in sys.stdin:
                     time.sleep(0.01)
             if scenario == "observed":
                 notify("item/completed", turnId=turn, item={"type": "userMessage"})
+            if scenario == "plan-observed":
+                notify("turn/plan/updated", turnId=turn, explanation=None, plan=[
+                    {"step": "Inspect the change", "status": "inProgress"},
+                ])
             terminal = {"id": turn, "status": "interrupted"}
             if scenario != "unknown":
                 terminal["items"] = [{"type": "userMessage"}] if scenario == "admitted" else []
+            if scenario.startswith("history-") or scenario in ("observed", "compacted"):
+                terminal["itemsView"] = "notLoaded"
+            if scenario == "history-dropped":
+                notify("turn/completed", turn=terminal)
+                terminal = None
+        case "thread/turns/list":
+            assert params == {
+                "threadId": thread, "itemsView": "full", "limit": 1, "sortDirection": "desc",
+            }
+            assert scenario.startswith("history-") or scenario == "compacted"
+            items = {
+                "history-admitted": [{"type": "userMessage"}],
+                "compacted": [{"type": "contextCompaction"}],
+            }.get(scenario, [])
+            result = {"data": [] if scenario == "history-missing" else [
+                {"id": turn, "status": "interrupted", "items": items, "itemsView": "full"},
+            ]}
         case method:
             raise AssertionError(method)
     send({"id": request["id"], "result": result})

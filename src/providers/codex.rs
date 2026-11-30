@@ -216,6 +216,7 @@ impl Client {
                                 | "item/plan/delta"
                                 | "item/completed"
                                 | "turn/started"
+                                | "turn/plan/updated"
                                 | "turn/completed"
                                 | "item/commandExecution/requestApproval"
                                 | "item/fileChange/requestApproval"
@@ -299,7 +300,11 @@ impl Client {
         Ok(())
     }
 
-    async fn interrupt_pending_prompt(&mut self, thread: &str, turn: &str) -> Result<bool> {
+    async fn interrupt_pending_prompt(
+        &mut self,
+        thread: &NativeThreadId,
+        turn: &NativeTurnId,
+    ) -> Result<bool> {
         let wire_id = self.next_id;
         self.next_id += 1;
         self.rpc
@@ -307,21 +312,55 @@ impl Client {
                 "threadId":thread,"turnId":turn
             }}))
             .await?;
+        let mut acknowledged = false;
+        let mut terminal = None;
         loop {
             let frame = self.read().await?;
-            if frame["id"] == wire_id && frame.get("error").is_some() {
-                return Ok(false);
-            }
             let params = &frame["params"];
-            if params["threadId"] != thread {
-                continue;
+            if frame["id"] == wire_id && frame.get("method").is_none() {
+                if frame.get("result").is_none() {
+                    return Ok(false);
+                }
+                acknowledged = true;
+            } else if params["threadId"] == thread.0 {
+                if prompt_activity(&frame, turn) {
+                    return Ok(false);
+                }
+                if frame["method"] == "turn/completed" && params["turn"]["id"] == turn.0 {
+                    terminal = Some(params["turn"].clone());
+                }
             }
-            if prompt_activity(&frame, turn) {
-                return Ok(false);
+            if acknowledged && let Some(terminal) = terminal {
+                return Ok(self.prompt_was_dropped(thread, turn, &terminal).await);
             }
-            if frame["method"] == "turn/completed" && params["turn"]["id"] == turn {
-                return Ok(interrupted_without_items(&params["turn"]));
+        }
+    }
+
+    async fn prompt_was_dropped(
+        &mut self,
+        thread: &NativeThreadId,
+        turn: &NativeTurnId,
+        terminal: &Value,
+    ) -> bool {
+        if !interrupted_without_prompt_activity(terminal) {
+            return false;
+        }
+        match terminal["itemsView"].as_str() {
+            None if terminal.get("itemsView").is_none() => true,
+            Some("full") => true,
+            Some("notLoaded" | "summary") => {
+                // Lifecycle notifications can omit persisted user items.
+                let history = self.request("thread/turns/list", json!({
+                    "threadId": thread, "itemsView": "full", "limit": 1, "sortDirection": "desc"
+                })).await;
+                history.is_ok_and(|history| {
+                    let latest = &history["data"][0];
+                    latest["id"] == turn.0
+                        && latest["itemsView"] == "full"
+                        && interrupted_without_prompt_activity(latest)
+                })
             }
+            _ => false,
         }
     }
 
@@ -476,7 +515,9 @@ impl Client {
             .pointer("/turn/id")
             .and_then(Value::as_str)
             .ok_or_else(|| protocol("missing native turn ID"))?;
-        let mut prompt_observed = has_turn_items(&started["turn"]);
+        let mut prompt_observed = has_prompt_activity_items(&started["turn"]);
+        let native_thread = NativeThreadId(thread.to_owned());
+        let native_turn = NativeTurnId(id.to_owned());
         // Resume can emit the preceding turn's cumulative counters before acknowledging
         // turn/start. Without that baseline, the thread total cannot be attributed to this run.
         let baseline = if turn.resume.is_none() && turn.fork.is_none() {
@@ -497,7 +538,7 @@ impl Client {
                 )
                 .next_back()
         };
-        match update(Update::Started(Some(NativeTurnId(id.to_owned())))) {
+        match update(Update::Started(Some(native_turn.clone()))) {
             Err(Error::Interrupted) if *recovery.stop.borrow() == RunStop::Hold => {}
             result => result?,
         }
@@ -526,7 +567,7 @@ impl Client {
                         if foreground_complete || prompt_observed {
                             return Err(Error::Interrupted);
                         }
-                        *recovery.dropped = self.interrupt_pending_prompt(thread, id).await?;
+                        *recovery.dropped = self.interrupt_pending_prompt(&native_thread, &native_turn).await?;
                         return Err(Error::Interrupted);
                     }
                     frame = self.read() => frame?,
@@ -579,17 +620,18 @@ impl Client {
             let root_frame = p["threadId"] == thread;
             let method = frame["method"].as_str();
             if root_frame {
-                prompt_observed |= prompt_activity(&frame, id);
+                prompt_observed |= prompt_activity(&frame, &native_turn);
                 if method == Some("turn/completed")
                     && p["turn"]["id"] == id
                     && p["turn"]["status"] == "interrupted"
                 {
-                    // A terminal turn with an explicit empty item list can prove
-                    // non-delivery only if this turn showed no earlier activity.
+                    // Check terminal evidence only when the stream showed no prompt activity.
                     *recovery.dropped = !foreground_complete
                         && *recovery.stop.borrow() == RunStop::Hold
                         && !prompt_observed
-                        && interrupted_without_items(&p["turn"]);
+                        && self
+                            .prompt_was_dropped(&native_thread, &native_turn, &p["turn"])
+                            .await;
                     return Err(Error::Interrupted);
                 }
             }
@@ -876,27 +918,39 @@ impl Client {
     }
 }
 
-fn has_turn_items(turn: &Value) -> bool {
+fn has_prompt_activity_items(turn: &Value) -> bool {
     turn["items"]
         .as_array()
-        .is_some_and(|items| !items.is_empty())
+        .is_some_and(|items| items.iter().any(|item| item["type"] != "contextCompaction"))
 }
 
-fn prompt_activity(frame: &Value, turn: &str) -> bool {
+fn prompt_activity(frame: &Value, turn: &NativeTurnId) -> bool {
     let params = &frame["params"];
     match frame["method"].as_str() {
-        Some("turn/started") => params["turn"]["id"] == turn && has_turn_items(&params["turn"]),
-        Some(method)
-            if method.starts_with("item/") || method == "mcpServer/elicitation/request" =>
+        Some("turn/started") => {
+            params["turn"]["id"] == turn.0 && has_prompt_activity_items(&params["turn"])
+        }
+        Some("item/started" | "item/completed")
+            if params["item"]["type"] == "contextCompaction" =>
         {
-            params["turnId"] == turn
+            // Codex can compact the existing context before admitting the prompt.
+            false
+        }
+        Some(method)
+            if method.starts_with("item/")
+                || matches!(
+                    method,
+                    "mcpServer/elicitation/request" | "turn/plan/updated"
+                ) =>
+        {
+            params["turnId"] == turn.0
         }
         _ => false,
     }
 }
 
-fn interrupted_without_items(turn: &Value) -> bool {
-    turn["status"] == "interrupted" && turn["items"].as_array().is_some_and(Vec::is_empty)
+fn interrupted_without_prompt_activity(turn: &Value) -> bool {
+    turn["status"] == "interrupted" && turn["items"].is_array() && !has_prompt_activity_items(turn)
 }
 
 struct PromptRecovery<'a> {
