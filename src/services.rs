@@ -121,6 +121,7 @@ pub trait Resource: Send {
 struct Active {
     thread: ThreadId,
     kind: Kind,
+    checkout: PathBuf,
     resource: Box<dyn Resource>,
 }
 #[derive(Default)]
@@ -129,6 +130,14 @@ pub(crate) struct Registry {
     resources: HashMap<ServiceHandleId, Active>,
 }
 impl Registry {
+    pub(crate) fn terminal_checkouts(&self) -> Vec<PathBuf> {
+        self.resources
+            .values()
+            .filter(|resource| resource.kind == Kind::Terminal)
+            .map(|resource| resource.checkout.clone())
+            .collect()
+    }
+
     pub(crate) fn close_thread(&mut self, thread: &ThreadId) {
         self.resources.retain(|_, r| &r.thread != thread);
     }
@@ -180,6 +189,7 @@ impl Huggler {
             Active {
                 thread: thread.clone(),
                 kind,
+                checkout,
                 resource,
             },
         );

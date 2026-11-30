@@ -8,11 +8,14 @@ use crate::{
 };
 use std::fs::OpenOptions;
 
+mod build_cache;
+
 #[derive(Clone)]
 struct OrphanedWorktree {
     path: PathBuf,
     common_dir: String,
     base_commit: String,
+    project: Option<String>,
 }
 
 struct WorktreeMutationGuard {
@@ -21,7 +24,7 @@ struct WorktreeMutationGuard {
 
 impl WorktreeMutationGuard {
     fn acquire(worktree: &OrphanedWorktree) -> Result<Self> {
-        let mut locks = Vec::new();
+        let mut guard = Self { locks: Vec::new() };
         for name in ["index", "HEAD"] {
             let path = git(
                 &worktree.path,
@@ -31,11 +34,8 @@ impl WorktreeMutationGuard {
             lock.push(".lock");
             let lock = PathBuf::from(lock);
             match OpenOptions::new().write(true).create_new(true).open(&lock) {
-                Ok(_) => locks.push(lock),
+                Ok(_) => guard.locks.push(lock),
                 Err(error) => {
-                    for acquired in &locks {
-                        let _ = std::fs::remove_file(acquired);
-                    }
                     return Err(if error.kind() == std::io::ErrorKind::AlreadyExists {
                         Error::Busy
                     } else {
@@ -44,7 +44,7 @@ impl WorktreeMutationGuard {
                 }
             }
         }
-        Ok(Self { locks })
+        Ok(guard)
     }
 }
 
@@ -78,16 +78,11 @@ fn directory_bytes(root: &Path) -> Option<u64> {
 }
 
 fn inspect_orphaned_worktree(worktree: &OrphanedWorktree) -> OrphanedWorktreeEntry {
-    let bytes = if worktree.path.exists() {
-        directory_bytes(&worktree.path)
-    } else {
-        Some(0)
-    };
     let entry = |outcome, reason: &str| OrphanedWorktreeEntry {
         path: worktree.path.clone(),
         outcome,
         reason: reason.into(),
-        bytes,
+        bytes: None,
     };
     let metadata = match std::fs::symlink_metadata(&worktree.path) {
         Ok(metadata) => metadata,
@@ -125,7 +120,7 @@ fn inspect_orphaned_worktree(worktree: &OrphanedWorktree) -> OrphanedWorktreeEnt
             "checkout path changed since reservation",
         );
     }
-    if !worktree.path.join(".git").is_file() {
+    if !std::fs::symlink_metadata(worktree.path.join(".git")).is_ok_and(|m| m.is_file()) {
         return entry(
             OrphanedWorktreeOutcome::Kept,
             "checkout is not a linked worktree",
@@ -212,98 +207,71 @@ fn inspect_orphaned_worktree(worktree: &OrphanedWorktree) -> OrphanedWorktreeEnt
 }
 
 impl Database {
-    fn orphaned_worktrees(&self) -> Result<Vec<OrphanedWorktree>> {
-        let mut result = Vec::new();
+    fn orphaned_worktrees(&self, terminals: &[PathBuf]) -> Result<Vec<OrphanedWorktree>> {
         let mut worktrees = self.db.prepare(
-            "SELECT w.path,w.common_dir,w.base_commit FROM worktree w
+            "SELECT w.path,w.common_dir,w.base_commit,NULL FROM worktree w
              WHERE NOT EXISTS(SELECT 1 FROM thread t WHERE t.worktree_path=w.path)
              AND NOT EXISTS(SELECT 1 FROM project p WHERE p.root=w.path)
-             ORDER BY w.path",
+             UNION ALL
+             SELECT p.root,a.common_dir,a.base_commit,p.id
+             FROM allocated_workspace a JOIN project p ON p.id=a.project
+             WHERE coalesce(a.launch_until,0)<=unixepoch()
+             AND NOT EXISTS(SELECT 1 FROM thread t WHERE t.project=p.id OR t.worktree_path=p.root)
+             AND NOT EXISTS(SELECT 1 FROM workspace_setup s WHERE s.project=p.id AND s.state='running')
+             ORDER BY 1",
         )?;
         let rows = worktrees.query_map([], |row| {
             Ok(OrphanedWorktree {
                 path: PathBuf::from(row.get::<_, String>(0)?),
                 common_dir: row.get(1)?,
                 base_commit: row.get(2)?,
+                project: row.get(3)?,
             })
         })?;
-        result.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
-        Ok(result)
+        let mut checkouts = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        checkouts.retain(|checkout| {
+            !terminals
+                .iter()
+                .any(|path| path.starts_with(&checkout.path))
+        });
+        Ok(checkouts)
     }
 
-    pub fn inspect_orphaned_worktrees(&self) -> Result<OrphanedWorktreeReport> {
+    pub fn inspect_orphaned_worktrees(
+        &self,
+        terminals: &[PathBuf],
+    ) -> Result<OrphanedWorktreeReport> {
         Ok(OrphanedWorktreeReport {
             entries: self
-                .orphaned_worktrees()?
+                .orphaned_worktrees(terminals)?
                 .iter()
-                .map(inspect_orphaned_worktree)
+                .map(|checkout| OrphanedWorktreeEntry {
+                    bytes: directory_bytes(&checkout.path),
+                    ..inspect_orphaned_worktree(checkout)
+                })
                 .collect(),
-            bytes_freed: 0,
+            ..Default::default()
         })
     }
 
-    pub fn cleanup_orphaned_worktrees(&mut self) -> Result<OrphanedWorktreeReport> {
+    pub fn cleanup_orphaned_worktrees(
+        &mut self,
+        terminals: &[PathBuf],
+    ) -> Result<OrphanedWorktreeReport> {
         let mut report = OrphanedWorktreeReport::default();
-        for worktree in self.orphaned_worktrees()? {
+        for worktree in self.orphaned_worktrees(terminals)? {
             let inspected = inspect_orphaned_worktree(&worktree);
             if inspected.outcome != OrphanedWorktreeOutcome::Removable {
-                report.entries.push(inspected);
+                report.entries.push(OrphanedWorktreeEntry {
+                    bytes: directory_bytes(&worktree.path),
+                    ..inspected
+                });
                 continue;
             }
-            let existed = worktree.path.exists();
-            let guard = if existed {
-                match WorktreeMutationGuard::acquire(&worktree) {
-                    Ok(guard) => Some(guard),
-                    Err(error) => {
-                        report.entries.push(OrphanedWorktreeEntry {
-                            outcome: OrphanedWorktreeOutcome::Failed,
-                            reason: format!("checkout is being changed: {error}"),
-                            ..inspected
-                        });
-                        continue;
-                    }
-                }
-            } else {
-                None
-            };
-            let rechecked = inspect_orphaned_worktree(&worktree);
-            if rechecked.outcome != OrphanedWorktreeOutcome::Removable {
-                report.entries.push(rechecked);
-                continue;
-            }
-            let result = (|| -> Result<()> {
-                let tx = self.db.transaction()?;
-                let removed = tx.execute(
-                    "DELETE FROM worktree WHERE path=? AND NOT EXISTS(
-                       SELECT 1 FROM thread WHERE worktree_path=?
-                     ) AND NOT EXISTS(SELECT 1 FROM project WHERE root=?)",
-                    params![
-                        worktree.path.to_str(),
-                        worktree.path.to_str(),
-                        worktree.path.to_str()
-                    ],
-                )?;
-                if removed != 1 {
-                    return Err(Error::Busy);
-                }
-                if existed {
-                    let path = worktree.path.to_str().ok_or_else(|| {
-                        Error::Invalid("managed worktree path requires UTF-8".into())
-                    })?;
-                    git(
-                        Path::new(&worktree.common_dir),
-                        &["worktree", "remove", "--", path],
-                    )?;
-                }
-                tx.commit()?;
-                Ok(())
-            })();
-            drop(guard);
+            let result = self.remove_orphan(&worktree, true);
             match result {
-                Ok(()) => {
-                    report.bytes_freed = report
-                        .bytes_freed
-                        .saturating_add(inspected.bytes.unwrap_or(0));
+                Ok((existed, bytes)) => {
+                    report.bytes_freed = report.bytes_freed.saturating_add(bytes.unwrap_or(0));
                     report.entries.push(OrphanedWorktreeEntry {
                         outcome: OrphanedWorktreeOutcome::Removed,
                         reason: if existed {
@@ -311,17 +279,80 @@ impl Database {
                         } else {
                             "removed stale managed checkout reservation".into()
                         },
-                        ..rechecked
+                        bytes,
+                        ..inspected
                     });
                 }
                 Err(error) => report.entries.push(OrphanedWorktreeEntry {
                     outcome: OrphanedWorktreeOutcome::Failed,
                     reason: error.to_string(),
-                    ..rechecked
+                    ..inspected
                 }),
             }
         }
         Ok(report)
+    }
+
+    fn remove_orphan(
+        &mut self,
+        checkout: &OrphanedWorktree,
+        honor_launch: bool,
+    ) -> Result<(bool, Option<u64>)> {
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let path = checkout
+            .path
+            .to_str()
+            .ok_or_else(|| Error::Invalid("managed worktree path requires UTF-8".into()))?;
+        let removed = match &checkout.project {
+            Some(project) => tx.execute(
+                "DELETE FROM project WHERE id=?1 AND root=?2 AND EXISTS(
+                    SELECT 1 FROM allocated_workspace WHERE project=?1
+                    AND (NOT ?3 OR coalesce(launch_until,0)<=unixepoch())
+                 ) AND NOT EXISTS(SELECT 1 FROM thread WHERE project=?1 OR worktree_path=?2)
+                   AND NOT EXISTS(SELECT 1 FROM workspace_setup WHERE project=?1 AND state='running')",
+                params![project, path, honor_launch],
+            )?,
+            None => tx.execute(
+                "DELETE FROM worktree WHERE path=?1
+                 AND NOT EXISTS(SELECT 1 FROM thread WHERE worktree_path=?1)
+                 AND NOT EXISTS(SELECT 1 FROM project WHERE root=?1)",
+                [path],
+            )?,
+        };
+        if removed != 1 {
+            return Err(Error::Busy);
+        }
+        let existed = checkout.path.try_exists()?;
+        let _guard = existed
+            .then(|| WorktreeMutationGuard::acquire(checkout))
+            .transpose()?;
+        let bytes = if existed {
+            directory_bytes(&checkout.path)
+        } else {
+            Some(0)
+        };
+        let rechecked = inspect_orphaned_worktree(checkout);
+        if rechecked.outcome != OrphanedWorktreeOutcome::Removable {
+            return Err(Error::Invalid(rechecked.reason));
+        }
+        if existed {
+            git(
+                Path::new(&checkout.common_dir),
+                &["worktree", "remove", "--", path],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM build_cache WHERE checkout=? AND external=0",
+            [path],
+        )?;
+        tx.execute(
+            "UPDATE build_cache SET checkout=NULL WHERE checkout=? AND external=1",
+            [path],
+        )?;
+        tx.commit()?;
+        Ok((existed, bytes))
     }
 
     pub fn allocate_workspace(
@@ -367,7 +398,7 @@ impl Database {
             params![project.id.0, checkout.path],
         )?;
         tx.execute(
-            "INSERT INTO allocated_workspace VALUES(?,?,?)",
+            "INSERT INTO allocated_workspace(project,common_dir,base_commit,launch_until) VALUES(?,?,?,unixepoch()+900)",
             params![project.id.0, repository, commit],
         )?;
         tx.commit()?;
@@ -389,8 +420,19 @@ impl Database {
                 ))),
             };
         }
+        self.refresh_launch_reservation(&project.id)?;
         Ok(project)
     }
+
+    fn refresh_launch_reservation(&self, project: &ProjectId) -> Result<()> {
+        self.db.execute(
+            "UPDATE allocated_workspace SET launch_until=unixepoch()+900
+             WHERE project=? AND launch_until IS NOT NULL",
+            [&project.0],
+        )?;
+        Ok(())
+    }
+
     pub fn allocated_workspaces(&self, source: &ProjectId) -> Result<Vec<Project>> {
         let repository = worktree::repository(&self.project_root(source)?)?;
         let mut stmt = self.db.prepare("SELECT p.id,p.root FROM allocated_workspace a JOIN project p ON p.id=a.project WHERE a.common_dir=? ORDER BY p.root")?;
@@ -414,43 +456,15 @@ impl Database {
             )
             .optional()?
             .ok_or(Error::Forbidden)?;
-        let tx = self.db.transaction()?;
-        let in_use = tx
-            .prepare(
-                "SELECT 1 FROM thread t JOIN project p ON p.id=t.project
-             WHERE t.project=?1 OR t.worktree_path=?2 OR p.root=?2
-             UNION ALL SELECT 1 FROM workspace_setup WHERE project=?1 AND state='running'",
-            )?
-            .exists(params![project.0, root.to_str()])?;
-        if in_use {
-            return Err(Error::Busy);
-        }
-        // The allocation row owns this immutable project path, including after a
-        // layout change. Unmanaged projects cannot reach the Git removal below.
-        if root.try_exists()? {
-            if root.canonicalize()? != root
-                || !root.join(".git").is_file()
-                || worktree::clean_base(&root)? != (repository.clone(), commit)
-                || !git(
-                    &root,
-                    &[
-                        "status",
-                        "--porcelain",
-                        "--ignored",
-                        "--untracked-files=all",
-                    ],
-                )?
-                .is_empty()
-            {
-                return Err(Error::Invalid("checkout changed since allocation".into()));
-            }
-            git(
-                Path::new(&repository),
-                &["worktree", "remove", "--", root.to_str().unwrap()],
-            )?;
-        }
-        tx.execute("DELETE FROM project WHERE id=?", [&project.0])?;
-        tx.commit()?;
+        self.remove_orphan(
+            &OrphanedWorktree {
+                path: root,
+                common_dir: repository,
+                base_commit: commit,
+                project: Some(project.0.clone()),
+            },
+            false,
+        )?;
         Ok(())
     }
     pub fn begin_setup(&self, project: &ProjectId) -> Result<PathBuf> {
@@ -484,6 +498,7 @@ impl Database {
                 project.0
             ],
         )?;
+        self.refresh_launch_reservation(project)?;
         Ok(failure.map_or(SetupStatus::Ready, SetupStatus::Failed))
     }
     pub fn setup_status(&self, project: &ProjectId) -> Result<Option<SetupStatus>> {
@@ -557,6 +572,49 @@ mod tests {
     }
 
     #[test]
+    fn expired_allocations_are_swept_but_setup_and_shared_references_protect_them() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = dir.path().canonicalize()?.join("repo");
+        repository(&repo)?;
+        let mut db = Database::open(&dir.path().join("state"))?;
+        let source = db.project(&repo)?;
+        let abandoned = db.allocate_workspace(&source.id, "HEAD", None, Some("abandoned"))?;
+        let dirty = db.allocate_workspace(&source.id, "HEAD", None, Some("dirty"))?;
+        let setup = db.allocate_workspace(&source.id, "HEAD", None, Some("setup"))?;
+        let shared = db.allocate_workspace(&source.id, "HEAD", None, Some("shared"))?;
+        fs::write(dirty.root.join(".env"), "local data")?;
+        assert!(db.cleanup_orphaned_worktrees(&[])?.entries.is_empty());
+
+        db.begin_setup(&setup.id)?;
+        db.db
+            .execute("UPDATE allocated_workspace SET launch_until=0", [])?;
+        let thread = ThreadId("thread".into());
+        db.dispatch(&Command {
+            id: CommandId("launch".into()),
+            thread_id: thread.clone(),
+            action: Action::Launch {
+                project: shared.id.clone(),
+                name: "Thread".into(),
+                model: None,
+            },
+        })?;
+        let lease: Option<i64> = db.db.query_row(
+            "SELECT launch_until FROM allocated_workspace WHERE project=?",
+            [&shared.id.0],
+            |row| row.get(0),
+        )?;
+        assert_eq!(lease, None);
+
+        let report = db.cleanup_orphaned_worktrees(&[])?;
+        assert_eq!(report.entries.len(), 2);
+        assert!(!abandoned.root.exists());
+        assert!(dirty.root.join(".env").exists());
+        assert!(setup.root.exists());
+        assert!(shared.root.exists());
+        Ok(())
+    }
+
+    #[test]
     fn cleanup_removes_only_unchanged_orphaned_thread_worktrees() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let repo = dir.path().join("repo");
@@ -588,7 +646,7 @@ mod tests {
         git(&hidden, &["update-index", "--assume-unchanged", "tracked"])?;
         fs::write(hidden.join("tracked"), "hidden edit")?;
 
-        let inspected = db.inspect_orphaned_worktrees()?;
+        let inspected = db.inspect_orphaned_worktrees(&[])?;
         assert_eq!(inspected.entries.len(), 5);
         assert_eq!(
             inspected
@@ -619,7 +677,7 @@ mod tests {
             "checkout has tracked files hidden from Git status"
         );
 
-        let report = db.cleanup_orphaned_worktrees()?;
+        let report = db.cleanup_orphaned_worktrees(&[])?;
         assert_eq!(report.entries.len(), 5);
         assert!(report.bytes_freed > 0);
         assert!(!clean.exists());
@@ -646,7 +704,7 @@ mod tests {
             params![missing.to_str(), common_dir, base_commit],
         )?;
 
-        let report = db.cleanup_orphaned_worktrees()?;
+        let report = db.cleanup_orphaned_worktrees(&[])?;
         assert_eq!(report.entries.len(), 1);
         assert!(
             report
@@ -678,12 +736,12 @@ mod tests {
         let lock = PathBuf::from(format!("{index}.lock"));
         fs::write(&lock, "in progress")?;
 
-        let report = db.cleanup_orphaned_worktrees()?;
+        let report = db.cleanup_orphaned_worktrees(&[])?;
         assert_eq!(report.entries[0].outcome, OrphanedWorktreeOutcome::Failed);
         assert!(path.exists());
 
         fs::remove_file(lock)?;
-        let report = db.cleanup_orphaned_worktrees()?;
+        let report = db.cleanup_orphaned_worktrees(&[])?;
         assert_eq!(report.entries[0].outcome, OrphanedWorktreeOutcome::Removed);
         assert!(!path.exists());
         Ok(())
@@ -712,8 +770,8 @@ mod tests {
             params![path.to_str(), thread.0],
         )?;
 
-        assert!(db.inspect_orphaned_worktrees()?.entries.is_empty());
-        assert!(db.cleanup_orphaned_worktrees()?.entries.is_empty());
+        assert!(db.inspect_orphaned_worktrees(&[])?.entries.is_empty());
+        assert!(db.cleanup_orphaned_worktrees(&[])?.entries.is_empty());
         assert!(path.exists());
         Ok(())
     }

@@ -185,6 +185,11 @@ async fn existing_database_gets_title_revisions_without_losing_names() -> Result
          ALTER TABLE turn_effect DROP COLUMN stop_hold;
          ALTER TABLE turn_effect DROP COLUMN retry_inline_context;
          ALTER TABLE turn_effect DROP COLUMN submitted_app_context;
+         DROP TRIGGER attach_allocated_workspace;
+         DROP TRIGGER move_to_allocated_workspace;
+         ALTER TABLE allocated_workspace DROP COLUMN launch_until;
+         DROP TABLE build_cache;
+         DROP TABLE build_cache_policy;
          PRAGMA user_version=43;",
     )?;
 

@@ -169,6 +169,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/043.sql"),
     include_str!("../migrations/044.sql"),
     include_str!("../migrations/045.sql"),
+    include_str!("../migrations/046.sql"),
 ];
 
 const RUN_FIELDS: &str = "id, ordinal, status, native_turn, error, queue_held, delivery_slot, usage_limit_reset_at, prompt_suggestion, started_at_ms";

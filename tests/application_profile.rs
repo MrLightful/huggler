@@ -1458,3 +1458,104 @@ async fn github_pull_request_updates_are_bound_and_revalidate_the_head() -> Resu
     server.abort();
     rt.close().await
 }
+
+#[cfg(feature = "application")]
+#[tokio::test]
+async fn worktree_sweep_handles_allocations_and_evicts_only_registered_idle_caches() -> Result<()> {
+    use workspace::{OrphanedWorktreeOutcome, WorktreeBranch};
+
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("repo");
+    checkout(&root);
+    std::fs::write(root.join(".gitignore"), "target/\n.env\n")?;
+    run_git(&root, &["add", ".gitignore"])?;
+    run_git(
+        &root,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "Fixture",
+        ],
+    )?;
+    let opts = options(&dir.path().join("state"));
+    let rt = Huggler::open(opts.clone()).await?;
+    let source = rt.open_project(&root)?;
+    let orphan =
+        rt.allocate_workspace_on_branch(&source.id, "HEAD", WorktreeBranch::Exact("orphan"))?;
+    let idle =
+        rt.allocate_workspace_on_branch(&source.id, "HEAD", WorktreeBranch::Exact("idle"))?;
+    let launching = rt.allocate_workspace(&source.id)?;
+    let orphan_thread = launch(&rt, &orphan, "orphan", Provider::Codex);
+    let idle_thread = launch(&rt, &idle, "idle", Provider::Codex);
+    rt.delete_thread(&orphan_thread)?;
+
+    for project in [&idle, &launching] {
+        let target = project.root.join("target");
+        std::fs::create_dir(&target)?;
+        std::fs::write(target.join("object"), b"build")?;
+        rt.register_build_cache(&project.root, Path::new("target"))?;
+    }
+    std::fs::write(idle.root.join(".env"), "local data")?;
+    assert!(
+        rt.register_build_cache(&idle.root, Path::new(".gitignore"))
+            .is_err()
+    );
+    assert!(
+        rt.register_build_cache(&idle.root, Path::new("../repo"))
+            .is_err()
+    );
+    let external = rt.managed_build_cache(&idle.root)?;
+    assert!(!external.starts_with(&idle.root));
+    let output = external.join("object");
+    std::fs::write(&output, b"build")?;
+    std::fs::File::open(&output)?
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))?;
+    rt.set_build_cache_budget(Some(10))?;
+    rt.close().await?;
+
+    let rt = Huggler::open(opts).await?;
+    rt.set_service_host(
+        services::Kind::Terminal,
+        Some(Box::new(services::terminal::TerminalHost)),
+    )?;
+    let terminal = rt.open_service(
+        &idle_thread,
+        services::Open::Terminal {
+            executable: "/bin/sleep".into(),
+            args: vec!["30".into()],
+        },
+    )?;
+    let report = rt.cleanup_orphaned_worktrees()?;
+    assert_eq!(report.build_caches.bytes_remaining, 15);
+    assert!(report.build_caches.removed.is_empty());
+    assert_eq!(report.entries.len(), 1);
+    assert_eq!(report.entries[0].path, orphan.root);
+    assert_eq!(report.entries[0].outcome, OrphanedWorktreeOutcome::Removed);
+    assert!(!orphan.root.exists());
+    rt.close_service(&idle_thread, &terminal)?;
+
+    let report = rt.cleanup_orphaned_worktrees()?;
+    assert_eq!(report.build_caches.bytes_freed, 5);
+    assert_eq!(report.build_caches.bytes_remaining, 10);
+    assert_eq!(report.build_caches.removed, [idle.root.join("target")]);
+    assert!(report.build_caches.failures.is_empty());
+    assert!(!idle.root.join("target").exists());
+    assert!(external.exists());
+
+    rt.set_build_cache_budget(Some(0))?;
+    let report = rt.cleanup_orphaned_worktrees()?;
+    assert_eq!(report.build_caches.bytes_remaining, 5);
+    assert_eq!(report.build_caches.removed, [external.clone()]);
+    assert!(!external.exists());
+    assert_eq!(rt.managed_build_cache(&idle.root)?, external);
+    assert!(idle.root.join(".env").exists());
+    assert!(launching.root.join("target/object").exists());
+    assert!(rt.read(&idle_thread).is_ok());
+    rt.close().await
+}
