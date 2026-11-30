@@ -22,6 +22,33 @@ pub enum WorktreeBranch<'a> {
     FromTitle(&'a str),
 }
 
+/// A first message accepted together with the new conversation.
+pub struct FirstMessage {
+    pub text: String,
+    pub files: Vec<Attachment>,
+}
+
+/// Launch a conversation in a new managed worktree on a local branch.
+pub struct WorktreeLaunch<'a> {
+    pub command: CommandId,
+    pub thread: ThreadId,
+    pub source: ProjectId,
+    pub revision: &'a str,
+    pub branch: WorktreeBranch<'a>,
+    pub name: String,
+    pub instance: ProviderInstanceId,
+    pub model: Option<String>,
+    pub options: ModelOptions,
+    pub first_message: Option<FirstMessage>,
+}
+
+/// The accepted launch and its reserved checkout.
+#[derive(Debug)]
+pub struct WorktreeLaunchReceipt {
+    pub receipt: Receipt,
+    pub checkout: PathBuf,
+}
+
 /// Result of inspecting or cleaning one unreferenced managed checkout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum OrphanedWorktreeOutcome {
@@ -144,6 +171,27 @@ impl Huggler {
         self.shared
             .access(|db| db.allocate_workspace(source, revision, branch, Some(name)))
     }
+    /// Prepare a worktree and atomically accept the conversation and optional first message.
+    /// Retry the same request with the same command ID to recover its checkout and receipt.
+    /// A Git checkout whose partial state cannot be verified is retained for inspection.
+    /// Before acceptance, an abandoned reservation can be found with
+    /// [Self::allocated_workspaces] and explicitly released if its checkout is unchanged.
+    /// Run this blocking Git operation off the UI or async executor thread.
+    pub fn launch_worktree(&self, request: WorktreeLaunch<'_>) -> Result<WorktreeLaunchReceipt> {
+        self.shared.schedule(|db| db.launch_worktree(request))
+    }
+
+    /// Whether an unaccepted launch still owns a checkout reservation.
+    pub fn has_pending_worktree_launch(&self, thread: &ThreadId) -> Result<bool> {
+        self.shared
+            .access(|db| db.has_pending_worktree_launch(thread))
+    }
+
+    /// Whether this conversation was launched with a managed worktree.
+    pub fn launched_in_worktree(&self, thread: &ThreadId) -> Result<bool> {
+        self.shared.access(|db| db.launched_in_worktree(thread))
+    }
+
     /// Enumerate managed checkout reservations in the same Git repository as the source.
     pub fn allocated_workspaces(&self, source: &ProjectId) -> Result<Vec<Project>> {
         self.shared.access(|db| db.allocated_workspaces(source))

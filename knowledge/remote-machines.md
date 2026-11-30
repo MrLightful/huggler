@@ -14,7 +14,7 @@ cargo install --locked --path . --features machine --bin hugglerd
 
 Make `hugglerd` and `codex` available on the remote account’s PATH. In particular, `ssh <alias> hugglerd socket-path` must resolve `hugglerd` in a non-interactive shell. Run `hugglerd serve` under a user process supervisor or in a persistent terminal session. Start with the default state directory at `~/.huggler/daemon`. To use a custom directory, set `HUGGLER_MACHINE_STATE_DIR` to the same absolute path for the service and the SSH command. The state directory is private to the remote account. To choose a different Codex executable, set `HUGGLER_CODEX` on the service.
 
-Run `ssh <alias>` once from a local terminal to verify the host key and confirm that authentication works. For a custom port use `ssh -p <port> <user>@<host>`. Desktop reuses OpenSSH configuration and requires a trusted host key and non-interactive authentication.
+Run `ssh <alias>` once from a local terminal to verify the host key and confirm that authentication works. For a custom port use `ssh -p <port> <user>@<host>`. Desktop reuses OpenSSH configuration and requires a trusted host key and non-interactive authentication. Rust hosts on Unix can use `huggler::machine::ssh::Connection` with the `machine` feature. The connection owns the tunnel and checks the remote environment identity before returning a bound machine client. Keep the connection alive while issuing requests.
 
 ## Open a remote conversation
 

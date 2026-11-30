@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     workspace::{
         OrphanedWorktreeEntry, OrphanedWorktreeOutcome, OrphanedWorktreeReport, SetupStatus,
-        WorktreeBranch,
+        WorktreeBranch, WorktreeLaunch, WorktreeLaunchReceipt,
     },
     worktree::{self, git},
 };
@@ -212,6 +212,20 @@ fn inspect_checkout(worktree: &ManagedCheckout, expected_commit: &str) -> Orphan
     )
 }
 
+fn reserve_allocation(tx: &Transaction, checkout: &Worktree) -> Result<ProjectId> {
+    let project = ProjectId(new_id());
+    tx.execute(
+        "INSERT INTO project(id,root) VALUES(?,?)",
+        params![project.0, checkout.path],
+    )?;
+    tx.execute(
+        "INSERT INTO allocated_workspace(project,common_dir,base_commit,launch_until)
+         VALUES(?,?,?,unixepoch()+900)",
+        params![project.0, checkout.common_dir, checkout.base_commit],
+    )?;
+    Ok(project)
+}
+
 impl Database {
     fn orphaned_worktrees(&self, terminals: &[PathBuf]) -> Result<Vec<ManagedCheckout>> {
         let mut worktrees = self.db.prepare(
@@ -311,6 +325,17 @@ impl Database {
             .path
             .to_str()
             .ok_or_else(|| Error::Invalid("managed worktree path requires UTF-8".into()))?;
+        if let Some(project) = &checkout.project
+            && !honor_launch
+        {
+            // Explicit release cancels an unaccepted launch. An expired launch
+            // keeps its record so a stale retry cannot create another checkout.
+            tx.execute(
+                "DELETE FROM workspace_launch WHERE project=?
+                 AND NOT EXISTS(SELECT 1 FROM receipt WHERE command_id=workspace_launch.command_id)",
+                [project],
+            )?;
+        }
         let removed = match &checkout.project {
             Some(project) => tx.execute(
                 "DELETE FROM project WHERE id=?1 AND root=?2 AND EXISTS(
@@ -371,7 +396,7 @@ impl Database {
         name: Option<&str>,
     ) -> Result<Project> {
         let root = self.project_root(source)?;
-        let (repository, commit) = worktree::base_at(&root, revision)?;
+        let (common_dir, base_commit) = worktree::base_at(&root, revision)?;
         let named_branch = branch
             .map(|naming| worktree::resolve_new_branch(&root, naming).map(|name| (naming, name)))
             .transpose()?;
@@ -390,25 +415,17 @@ impl Database {
                 .to_str()
                 .ok_or_else(|| Error::Invalid("expected UTF-8 workspace".into()))?
                 .into(),
-            common_dir: repository.clone(),
-            base_commit: commit.clone(),
+            common_dir,
+            base_commit,
             ready: false,
         };
         // Reserve the path before Git touches the filesystem. After a crash the host can
         // enumerate the reservation and explicitly release a missing or clean checkout.
+        let tx = self.db.transaction()?;
         let project = Project {
-            id: ProjectId(new_id()),
+            id: reserve_allocation(&tx, &checkout)?,
             root: path,
         };
-        let tx = self.db.transaction()?;
-        tx.execute(
-            "INSERT INTO project(id,root) VALUES(?,?)",
-            params![project.id.0, checkout.path],
-        )?;
-        tx.execute(
-            "INSERT INTO allocated_workspace(project,common_dir,base_commit,launch_until) VALUES(?,?,?,unixepoch()+900)",
-            params![project.id.0, repository, commit],
-        )?;
         tx.commit()?;
         if let Err(error) = checkout.prepare() {
             if !project.root.try_exists()? {
@@ -439,6 +456,235 @@ impl Database {
             [&project.0],
         )?;
         Ok(())
+    }
+
+    pub(crate) fn launch_worktree(
+        &mut self,
+        request: WorktreeLaunch<'_>,
+    ) -> Result<(WorktreeLaunchReceipt, Vec<(ThreadId, RunId)>)> {
+        let WorktreeLaunch {
+            command,
+            thread,
+            source,
+            revision,
+            branch,
+            name,
+            instance,
+            model,
+            options,
+            first_message,
+        } = request;
+        if command.0.trim().is_empty() || thread.0.trim().is_empty() || name.trim().is_empty() {
+            return Err(Error::Invalid("empty thread ID, command ID or name".into()));
+        }
+        let first = first_message
+            .as_ref()
+            .map(|message| (message.text.as_str(), message.files.as_slice()));
+        let message_intent = match first {
+            Some((text, [])) => {
+                if text.trim().is_empty() {
+                    return Err(Error::Invalid("empty message".into()));
+                }
+                Some(serde_json::to_string(text)?)
+            }
+            Some((text, files)) => Some(uploads::receipt_files(text, files)?),
+            None => None,
+        };
+        let branch_intent = match branch {
+            WorktreeBranch::Exact(name) => ("exact", name),
+            WorktreeBranch::FromTitle(title) => ("from_title", title),
+        };
+        let intent = serde_json::to_string(&(
+            "workspace_launch",
+            &source,
+            revision,
+            branch_intent,
+            &name,
+            &instance,
+            &model,
+            &options,
+            message_intent,
+        ))?;
+        let conflict = |original_thread| Error::Conflict {
+            command: command.clone(),
+            original_thread,
+            requested_thread: thread.clone(),
+        };
+        let prior = self
+            .db
+            .query_row(
+                "SELECT action,result FROM receipt WHERE command_id=?",
+                [&command.0],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        if let Some((original, result)) = prior {
+            let receipt: Receipt = serde_json::from_str(&result)?;
+            if original != intent || receipt.thread_id != thread {
+                return Err(conflict(receipt.thread_id));
+            }
+            let path: String = self.db.query_row(
+                "SELECT path FROM workspace_launch WHERE command_id=?",
+                [&command.0],
+                |row| row.get(0),
+            )?;
+            return Ok((
+                WorktreeLaunchReceipt {
+                    receipt,
+                    checkout: path.into(),
+                },
+                vec![],
+            ));
+        }
+        if self
+            .db
+            .prepare("SELECT 1 FROM thread WHERE id=?")?
+            .exists([&thread.0])?
+        {
+            return Err(Error::Invalid("thread already exists".into()));
+        }
+        validate_model_options(
+            &creation::instance_driver(&self.db, instance.as_str())?,
+            &options,
+        )?;
+
+        let pending = self
+            .db
+            .query_row(
+                "SELECT l.command_id,l.thread_id,l.intent,l.project,l.path,l.branch,
+                    a.common_dir,a.base_commit
+             FROM workspace_launch l LEFT JOIN allocated_workspace a ON a.project=l.project
+             WHERE l.command_id=?1 OR l.thread_id=?2 ORDER BY l.command_id=?1 DESC",
+                params![command.0, thread.0],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        ThreadId(row.get(1)?),
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let (project, checkout, branch_name) = if let Some((
+            key,
+            original_thread,
+            original,
+            project,
+            path,
+            branch,
+            common_dir,
+            base_commit,
+        )) = pending
+        {
+            if key != command.0 || original_thread != thread || original != intent {
+                return Err(conflict(original_thread));
+            }
+            let (Some(project), Some(common_dir), Some(base_commit)) =
+                (project, common_dir, base_commit)
+            else {
+                return Err(Error::Invalid("launch checkout was released".into()));
+            };
+            (
+                ProjectId(project),
+                Worktree {
+                    path,
+                    common_dir,
+                    base_commit,
+                    ready: false,
+                },
+                branch,
+            )
+        } else {
+            let root = self.project_root(&source)?;
+            let (common_dir, base_commit) = worktree::base_at(&root, revision)?;
+            let branch_name = worktree::resolve_new_branch(&root, branch)?;
+            let path = checkout_path(&self.db, &self.storage, &self.state_dir, &root)?;
+            let checkout = Worktree {
+                path: path
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| Error::Invalid("expected UTF-8 workspace".into()))?,
+                common_dir,
+                base_commit,
+                ready: false,
+            };
+            // Commit the reservation before Git runs. A retry resumes the same checkout
+            // and pinned commit even if the caller's base ref has moved.
+            let tx = self.db.transaction()?;
+            let project = reserve_allocation(&tx, &checkout)?;
+            tx.execute(
+                "INSERT INTO workspace_launch(command_id,thread_id,intent,project,path,branch)
+                 VALUES(?,?,?,?,?,?)",
+                params![
+                    command.0,
+                    thread.0,
+                    intent,
+                    project.0,
+                    checkout.path,
+                    branch_name
+                ],
+            )?;
+            tx.commit()?;
+            (project, checkout, branch_name)
+        };
+        let path = PathBuf::from(&checkout.path);
+        self.refresh_launch_reservation(&project)?;
+        checkout.prepare()?;
+        worktree::ensure_launch_branch(&path, branch, &branch_name, |replacement| {
+            self.db.execute(
+                "UPDATE workspace_launch SET branch=? WHERE command_id=?",
+                params![replacement, command.0],
+            )?;
+            Ok(())
+        })?;
+        let (receipt, work) = self.dispatch_with_intent(
+            &Command {
+                id: command,
+                thread_id: thread,
+                action: Action::LaunchModelSelection {
+                    project,
+                    name,
+                    instance,
+                    model,
+                    options,
+                },
+            },
+            &intent,
+            first,
+        )?;
+        Ok((
+            WorktreeLaunchReceipt {
+                receipt,
+                checkout: path,
+            },
+            work.start,
+        ))
+    }
+
+    pub(crate) fn has_pending_worktree_launch(&self, thread: &ThreadId) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare(
+                "SELECT 1 FROM workspace_launch l
+             WHERE l.thread_id=? AND l.project IS NOT NULL
+             AND NOT EXISTS(SELECT 1 FROM receipt WHERE command_id=l.command_id)",
+            )?
+            .exists([&thread.0])?)
+    }
+
+    pub(crate) fn launched_in_worktree(&self, thread: &ThreadId) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare(
+                "SELECT 1 FROM workspace_launch l JOIN receipt r USING(command_id)
+             JOIN thread t ON t.id=l.thread_id AND t.project=l.project WHERE t.id=?",
+            )?
+            .exists([&thread.0])?)
     }
 
     pub fn allocated_workspaces(&self, source: &ProjectId) -> Result<Vec<Project>> {
