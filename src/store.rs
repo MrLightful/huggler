@@ -170,6 +170,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/044.sql"),
     include_str!("../migrations/045.sql"),
     include_str!("../migrations/046.sql"),
+    include_str!("../migrations/047.sql"),
+    include_str!("../migrations/048.sql"),
 ];
 
 const RUN_FIELDS: &str = "id, ordinal, status, native_turn, error, queue_held, delivery_slot, usage_limit_reset_at, prompt_suggestion, started_at_ms";
@@ -353,6 +355,8 @@ fn start_message(
     if (busy || held) && origin.is_none() && !enqueue {
         return Err(Error::Busy);
     }
+    #[cfg(feature = "application")]
+    workspaces::restore_thread_checkout(tx, thread)?;
     let (status, delivery) = if busy || (held && enqueue) {
         ("queued", PeerDelivery::Queued)
     } else {
@@ -807,8 +811,19 @@ impl Database {
                 receipt.message_id = Some(msg);
                 receipt.event_sequences = events;
             }
-            Action::SetSettled { settled } => {
-                if *settled {
+            Action::ArchiveConversation { .. } | Action::SetSettled { .. } => {
+                let settled = !matches!(cmd.action, Action::SetSettled { settled: false });
+                #[cfg(not(feature = "application"))]
+                if matches!(cmd.action, Action::ArchiveConversation { .. }) {
+                    return Err(Error::Unsupported(
+                        "workspace archiving requires the application feature".into(),
+                    ));
+                }
+                #[cfg(feature = "application")]
+                if let Action::ArchiveConversation { merged_tip } = &cmd.action {
+                    workspaces::request_archive(&tx, thread, merged_tip.as_deref())?;
+                }
+                if settled {
                     if tx.prepare("SELECT 1 FROM run WHERE thread_id=?1 AND status IN ('queued','starting','running','waiting')
                         UNION ALL SELECT 1 FROM native_child c JOIN run r ON r.id=c.run_id WHERE r.thread_id=?1 AND c.active
                         UNION ALL SELECT 1 FROM permission p JOIN run r ON r.id=p.run_id WHERE r.thread_id=?1 AND p.expired=0 AND p.decision IS NULL
@@ -816,10 +831,13 @@ impl Database {
                         return Err(Error::Busy);
                     }
                     tx.execute("DELETE FROM usage_recovery WHERE thread_id=?", [&thread.0])?;
+                } else {
+                    #[cfg(feature = "application")]
+                    workspaces::restore_thread_checkout(&tx, thread)?;
                 }
                 receipt
                     .event_sequences
-                    .extend(set_settled(&tx, thread, *settled)?);
+                    .extend(set_settled(&tx, thread, settled)?);
             }
             Action::SetModel { model } => {
                 if selection.as_ref() != Some(model) {

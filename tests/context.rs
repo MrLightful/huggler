@@ -1639,6 +1639,7 @@ async fn worktree_launch_recovers_prepared_checkout_and_accepts_first_message_on
     ));
     assert!(matches!(runtime.read(&thread), Err(Error::NotFound(_))));
     assert!(runtime.has_pending_worktree_launch(&thread)?);
+    assert!(runtime.cleanup_orphaned_worktrees()?.entries.is_empty());
     let reserved = runtime.allocated_workspaces(&project.id)?;
     assert_eq!(reserved.len(), 1);
     let path = reserved[0].root.clone();
@@ -1671,6 +1672,13 @@ async fn worktree_launch_recovers_prepared_checkout_and_accepts_first_message_on
     assert_eq!(runtime.thread_checkout(&thread)?, path);
     assert!(runtime.launched_in_worktree(&thread)?);
     assert!(!runtime.has_pending_worktree_launch(&thread)?);
+    let launch_until: Option<i64> =
+        rusqlite::Connection::open(opts.state_dir.join(&opts.storage.database_path))?.query_row(
+            "SELECT launch_until FROM allocated_workspace WHERE project=?",
+            [&reserved[0].id.0],
+            |row| row.get(0),
+        )?;
+    assert_eq!(launch_until, None);
     assert_eq!(git(&path, &["rev-parse", "HEAD"]), original);
     assert_eq!(git(&path, &["branch", "--show-current"]), "topic");
     let run = accepted.receipt.run_id.unwrap();

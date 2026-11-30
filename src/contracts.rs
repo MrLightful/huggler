@@ -337,6 +337,12 @@ pub enum Action {
     StopThread,
     /// Release queued runs on this thread in delivery order.
     ResumeQueue,
+    /// Mark a conversation as archived and reclaim its managed checkout if eligible.
+    ArchiveConversation {
+        /// A trusted host may supply the exact head of a verified merged pull request.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        merged_tip: Option<String>,
+    },
     SetSettled {
         settled: bool,
     },

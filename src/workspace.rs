@@ -78,6 +78,30 @@ pub struct OrphanedWorktreeReport {
     pub entries: Vec<OrphanedWorktreeEntry>,
     /// Best-effort logical bytes belonging to successfully removed directories.
     pub bytes_freed: u64,
+    /// Registered cache evictions performed under the configured byte budget.
+    #[serde(skip_serializing_if = "BuildCacheReport::is_empty")]
+    pub build_caches: BuildCacheReport,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct BuildCacheReport {
+    /// Best-effort logical size of the registered caches still on disk.
+    pub bytes_remaining: u64,
+    pub bytes_freed: u64,
+    pub removed: Vec<PathBuf>,
+    pub failures: Vec<BuildCacheFailure>,
+}
+
+impl BuildCacheReport {
+    fn is_empty(&self) -> bool {
+        self.bytes_remaining == 0 && self.removed.is_empty() && self.failures.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BuildCacheFailure {
+    pub path: PathBuf,
+    pub reason: String,
 }
 
 impl Huggler {
@@ -174,7 +198,18 @@ impl Huggler {
     }
     /// Release a managed checkout only after its last thread is removed.
     pub fn release_workspace(&self, project: &ProjectId) -> Result<()> {
-        self.shared.access(|db| db.release_workspace(project))
+        let services = self.shared.services.lock().unwrap();
+        self.shared.access(|db| {
+            let root = db.project_root(project)?;
+            if services
+                .terminal_checkouts()
+                .iter()
+                .any(|path| path.starts_with(&root))
+            {
+                return Err(Error::Busy);
+            }
+            db.release_workspace(project)
+        })
     }
     /// Inspect unreferenced Huggler-managed checkouts without changing them.
     ///
@@ -182,20 +217,57 @@ impl Huggler {
     /// ignored files is removable. Run this blocking filesystem and Git operation
     /// off the host's UI or async executor thread.
     pub fn inspect_orphaned_worktrees(&self) -> Result<OrphanedWorktreeReport> {
-        #[cfg(feature = "application")]
-        let _services = self.shared.services.lock().unwrap();
-        self.shared.access(|db| db.inspect_orphaned_worktrees())
+        let services = self.shared.services.lock().unwrap();
+        self.shared
+            .access(|db| db.inspect_orphaned_worktrees(&services.terminal_checkouts()))
     }
-    /// Remove only unreferenced Huggler-managed checkouts proven unchanged.
+    /// Sweep registered caches under the configured budget and remove unreferenced
+    /// Huggler-managed checkouts proven unchanged after any launch reservation expires.
     ///
     /// The host owns cleanup policy and scheduling. A typical host calls this at
     /// startup, after deleting a thread, periodically for retries, or on explicit
     /// user request. Changed and uncertain checkouts are retained and reported.
     pub fn cleanup_orphaned_worktrees(&self) -> Result<OrphanedWorktreeReport> {
-        #[cfg(feature = "application")]
-        let _services = self.shared.services.lock().unwrap();
-        self.shared.access(|db| db.cleanup_orphaned_worktrees())
+        let services = self.shared.services.lock().unwrap();
+        let terminals = services.terminal_checkouts();
+        self.shared.access(|db| {
+            let caches = db.cleanup_build_caches(&terminals)?;
+            db.retry_archives(&terminals)?;
+            let mut report = db.cleanup_orphaned_worktrees(&terminals)?;
+            report.build_caches = caches;
+            Ok(report)
+        })
     }
+    /// Persist the total logical-byte budget for registered build caches. None disables
+    /// eviction. The next worktree sweep applies the budget, including a zero-byte budget.
+    pub fn set_build_cache_budget(&self, budget_bytes: Option<u64>) -> Result<()> {
+        self.shared
+            .access(|db| db.set_build_cache_budget(budget_bytes))
+    }
+
+    /// Register a disposable top-level build directory in a managed checkout.
+    /// The host vouches for all contents. Re-registering records recent use.
+    pub fn register_build_cache(&self, checkout: &Path, relative: &Path) -> Result<()> {
+        self.shared
+            .access(|db| db.register_build_cache(checkout, relative))
+    }
+
+    /// Get the private cache directory for this checkout, creating it as needed and
+    /// recording recent use. Pass it to the build tool, e.g. via CARGO_TARGET_DIR.
+    pub fn managed_build_cache(&self, checkout: &Path) -> Result<PathBuf> {
+        self.shared.access(|db| db.managed_build_cache(checkout))
+    }
+
+    /// Stop tracking a cache without touching its contents.
+    pub fn unregister_build_cache(&self, path: &Path) -> Result<()> {
+        self.shared.access(|db| db.unregister_build_cache(path))
+    }
+    /// Whether the thread must restore its managed checkout before using the filesystem.
+    pub fn thread_checkout_is_archived(&self, thread: &ThreadId) -> Result<bool> {
+        self.shared
+            .access(|db| db.archived_checkout(&db.service_checkout(thread)?))
+    }
+
     pub fn workspace_setup_status(&self, project: &ProjectId) -> Result<Option<SetupStatus>> {
         self.shared.access(|db| db.setup_status(project))
     }
