@@ -131,24 +131,50 @@ pub(super) fn claim(
 }
 
 pub(super) fn receipt_action(action: &Action) -> Result<String> {
-    use sha2::{Digest, Sha256};
-    // Keep the original receipt format for existing actions. File bytes already live in
-    // the message table, so only persist a digest of each payload for idempotency.
+    // Keep the original receipt format for existing actions.
     if let Action::EnqueueFiles { text, files } = action {
-        Attachment::validate_batch(files)?;
-        let files: Vec<_> = files
-            .iter()
-            .map(|file| {
-                (
-                    &file.name,
-                    &file.mime,
-                    format!("{:x}", Sha256::digest(&file.bytes)),
-                )
-            })
-            .collect();
-        return Ok(serde_json::to_string(&("enqueue_files", text, files))?);
+        return receipt_files(text, files);
     }
     Ok(serde_json::to_string(action)?)
+}
+
+pub(super) fn receipt_files(text: &str, files: &[Attachment]) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    Attachment::validate_batch(files)?;
+    // Raw bytes already live in the message table.
+    let files: Vec<_> = files
+        .iter()
+        .map(|file| {
+            (
+                &file.name,
+                &file.mime,
+                format!("{:x}", Sha256::digest(&file.bytes)),
+            )
+        })
+        .collect();
+    Ok(serde_json::to_string(&("enqueue_files", text, files))?)
+}
+
+pub(super) fn start_with_files(
+    tx: &Transaction,
+    output: &dyn crate::AgentText,
+    thread: &ThreadId,
+    (text, files): (&str, &[Attachment]),
+    model: Option<String>,
+    enqueue: bool,
+) -> Result<(RunId, MessageId, Vec<i64>, PeerDelivery)> {
+    let combined;
+    let prompt = if files.is_empty() {
+        text
+    } else {
+        combined = self::prompt(output, text, files);
+        &combined
+    };
+    let result = start_message(tx, thread, prompt, model, None, enqueue)?;
+    if !files.is_empty() {
+        save(tx, &result.1, text, files)?;
+    }
+    Ok(result)
 }
 
 fn inline_text(file: &Attachment) -> Option<&str> {

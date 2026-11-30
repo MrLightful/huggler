@@ -123,3 +123,58 @@ fn each_stage_five_schema_preserves_previous_messages_and_receipts() -> Result<(
     }
     Ok(())
 }
+
+#[cfg(feature = "application")]
+#[test]
+fn unclaimed_worktree_launch_survives_reopen() -> Result<()> {
+    use crate::workspace::{FirstMessage, WorktreeBranch, WorktreeLaunch};
+
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let repo = root.join("repo");
+    std::fs::create_dir(&repo)?;
+    crate::worktree::git(&repo, &["init", "-q"])?;
+    crate::worktree::git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "Initial",
+        ],
+    )?;
+    let state = root.join("state");
+    std::fs::create_dir(&state)?;
+    let mut db = Database::open(&state)?;
+    let project = db.project(&repo)?;
+    let (accepted, work) = db.launch_worktree(WorktreeLaunch {
+        command: CommandId("worktree-launch".into()),
+        thread: ThreadId("worktree-thread".into()),
+        source: project.id,
+        revision: "HEAD",
+        branch: WorktreeBranch::Exact("topic"),
+        name: "Worktree launch".into(),
+        instance: ProviderInstanceId("codex".into()),
+        model: None,
+        options: ModelOptions::default(),
+        first_message: Some(FirstMessage {
+            text: "Start here".into(),
+            files: vec![],
+        }),
+    })?;
+    assert_eq!(work.len(), 1);
+    // Drop storage before any worker can claim the committed provider effect.
+    drop(db);
+    let mut reopened = Database::open(&state)?;
+    assert_eq!(reopened.ready_jobs()?, work);
+    let snapshot = reopened.read(&accepted.receipt.thread_id)?;
+    assert_eq!(snapshot.messages.len(), 1);
+    assert_eq!(snapshot.messages[0].text, "Start here");
+    Ok(())
+}

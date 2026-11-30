@@ -1,7 +1,7 @@
 use super::*;
 use crate::contracts::agent_commands::{CreateThreads, CreatedPeer};
 
-pub(super) fn instance_driver(tx: &Transaction, instance: &str) -> Result<String> {
+pub(super) fn instance_driver(tx: &Connection, instance: &str) -> Result<String> {
     tx.query_row(
         "SELECT driver FROM configured_provider WHERE id=?",
         [instance],

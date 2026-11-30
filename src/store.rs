@@ -169,6 +169,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/043.sql"),
     include_str!("../migrations/044.sql"),
     include_str!("../migrations/045.sql"),
+    include_str!("../migrations/046.sql"),
 ];
 
 const RUN_FIELDS: &str = "id, ordinal, status, native_turn, error, queue_held, delivery_slot, usage_limit_reset_at, prompt_suggestion, started_at_ms";
@@ -577,8 +578,17 @@ impl Database {
     }
 
     pub fn dispatch(&mut self, cmd: &Command) -> Result<(Receipt, DispatchWork)> {
-        let tx = self.db.transaction()?;
         let action = uploads::receipt_action(&cmd.action)?;
+        self.dispatch_with_intent(cmd, &action, None)
+    }
+
+    fn dispatch_with_intent(
+        &mut self,
+        cmd: &Command,
+        action: &str,
+        launch_message: Option<(&str, &[Attachment])>,
+    ) -> Result<(Receipt, DispatchWork)> {
+        let tx = self.db.transaction()?;
         let prior = tx
             .query_row(
                 "SELECT action,result FROM receipt WHERE command_id=?",
@@ -596,6 +606,24 @@ impl Database {
                 });
             }
             return Ok((receipt, DispatchWork::default()));
+        }
+        let pending = tx
+            .query_row(
+                "SELECT l.thread_id FROM workspace_launch l
+             LEFT JOIN receipt r USING(command_id)
+             WHERE r.command_id IS NULL AND l.project IS NOT NULL
+             AND (l.thread_id=?1 OR l.command_id=?2)
+             AND NOT (l.thread_id=?1 AND l.command_id=?2 AND l.intent=?3)",
+                params![cmd.thread_id.0, cmd.id.0, action],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        if let Some(thread) = pending {
+            return Err(Error::Conflict {
+                command: cmd.id.clone(),
+                original_thread: ThreadId(thread),
+                requested_thread: cmd.thread_id.clone(),
+            });
         }
         let thread = &cmd.thread_id;
         let mut work = DispatchWork::default();
@@ -688,6 +716,24 @@ impl Database {
                 receipt
                     .event_sequences
                     .push(event(&tx, thread, Change::Launched)?);
+                if let Some((text, files)) = launch_message {
+                    let (run, message, events, _) = uploads::start_with_files(
+                        &tx,
+                        &*self.output.text,
+                        thread,
+                        (text, files),
+                        model.clone(),
+                        false,
+                    )?;
+                    tx.execute(
+                        "UPDATE turn_effect SET durable_launch=1 WHERE run_id=?",
+                        [&run.0],
+                    )?;
+                    work.start.push((thread.clone(), run.clone()));
+                    receipt.run_id = Some(run);
+                    receipt.message_id = Some(message);
+                    receipt.event_sequences.extend(events);
+                }
             }
             Action::CaptureCheckpoint { through } => {
                 checkpoints::capture(&tx, thread, through)?;
@@ -844,19 +890,12 @@ impl Database {
                     Action::EnqueueFiles { files, .. } => files.as_slice(),
                     _ => &[],
                 };
-                let combined;
-                let prompt = if files.is_empty() {
-                    text
-                } else {
-                    combined = uploads::prompt(&*self.output.text, text, files);
-                    &combined
-                };
-                let (id, msg, events, delivery) = start_message(
+                let (id, msg, events, delivery) = uploads::start_with_files(
                     &tx,
+                    &*self.output.text,
                     thread,
-                    prompt,
+                    (text, files),
                     selection.flatten(),
-                    None,
                     matches!(
                         cmd.action,
                         Action::Enqueue { .. }
@@ -865,9 +904,6 @@ impl Database {
                             | Action::EnqueueFiles { .. }
                     ),
                 )?;
-                if !files.is_empty() {
-                    uploads::save(&tx, &msg, text, files)?;
-                }
                 if matches!(cmd.action, Action::SendPlan { .. })
                     && tx.execute(
                         "UPDATE turn_effect SET plan_mode=1 WHERE run_id=? AND

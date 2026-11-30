@@ -10,6 +10,8 @@ use std::{
     time::Duration,
 };
 
+pub mod ssh;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Machine {
     pub id: EnvironmentId,

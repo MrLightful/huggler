@@ -1569,3 +1569,123 @@ async fn acp_trace_keeps_mcp_source_across_partial_updates() -> Result<()> {
     assert!(payload.result.unwrap().contains("Found README.md"));
     rt.close().await
 }
+
+#[cfg(feature = "application")]
+#[tokio::test]
+async fn worktree_launch_recovers_prepared_checkout_and_accepts_first_message_once() -> Result<()> {
+    use huggler::workspace::{FirstMessage, WorktreeBranch, WorktreeLaunch};
+
+    let dir = tempfile::tempdir()?;
+    let repo = dir.path().join("repo");
+    checkout(&repo);
+    let git = |dir: &Path, args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .trim_end()
+            .to_owned()
+    };
+    git(&repo, &["commit", "--allow-empty", "-m", "initial"]);
+    let opts = options(&dir.path().join("state"));
+    let runtime = Huggler::open(opts.clone()).await?;
+    let project = runtime.open_project(&repo)?;
+    let thread = ThreadId("worktree-launch-thread".into());
+    let request = |text: &str| WorktreeLaunch {
+        command: CommandId("worktree-launch-command".into()),
+        thread: thread.clone(),
+        source: project.id.clone(),
+        revision: "HEAD",
+        branch: WorktreeBranch::Exact("topic"),
+        name: "Worktree launch".into(),
+        instance: ProviderInstanceId("codex".into()),
+        model: None,
+        options: ModelOptions::default(),
+        first_message: Some(FirstMessage {
+            text: text.into(),
+            files: vec![Attachment {
+                name: "notes.txt".into(),
+                mime: "text/plain".into(),
+                bytes: b"fixture".to_vec(),
+            }],
+        }),
+    };
+
+    let db = rusqlite::Connection::open(opts.state_dir.join(&opts.storage.database_path))?;
+    db.execute_batch(
+        "CREATE TRIGGER interrupt_launch BEFORE INSERT ON receipt
+         WHEN NEW.command_id='worktree-launch-command'
+         BEGIN SELECT RAISE(ABORT, 'interrupted before launch commit'); END;",
+    )?;
+    assert!(matches!(
+        runtime.launch_worktree(request("first")),
+        Err(Error::Storage(_))
+    ));
+    assert!(matches!(runtime.read(&thread), Err(Error::NotFound(_))));
+    assert!(runtime.has_pending_worktree_launch(&thread)?);
+    let reserved = runtime.allocated_workspaces(&project.id)?;
+    assert_eq!(reserved.len(), 1);
+    let path = reserved[0].root.clone();
+    assert!(path.join(".git").is_file());
+    runtime.close().await?;
+    db.execute_batch("DROP TRIGGER interrupt_launch")?;
+    drop(db);
+
+    // Move the source ref while the launch is pending. The reserved checkout must
+    // stay at its original commit and reuse the branch created by the first attempt.
+    let original = git(&repo, &["rev-parse", "HEAD"]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "advance",
+        ],
+    );
+    let runtime = Huggler::open(opts.clone()).await?;
+    assert!(matches!(
+        runtime.launch_worktree(request("changed")),
+        Err(Error::Conflict { .. })
+    ));
+    let accepted = runtime.launch_worktree(request("first"))?;
+    assert_eq!(accepted.checkout, path);
+    assert_eq!(runtime.thread_checkout(&thread)?, path);
+    assert!(runtime.launched_in_worktree(&thread)?);
+    assert!(!runtime.has_pending_worktree_launch(&thread)?);
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), original);
+    assert_eq!(git(&path, &["branch", "--show-current"]), "topic");
+    let run = accepted.receipt.run_id.unwrap();
+    assert_eq!(
+        runtime.wait(&thread, &run).await?.status,
+        RunStatus::Completed
+    );
+    assert_eq!(frames(&path, "turn/start").len(), 1);
+    runtime.close().await?;
+
+    let runtime = Huggler::open(opts).await?;
+    let replay = runtime.launch_worktree(request("first"))?;
+    assert_eq!(replay.checkout, path);
+    assert_eq!(replay.receipt.run_id, Some(run));
+    assert_eq!(replay.receipt.message_id, accepted.receipt.message_id);
+    assert_eq!(runtime.read(&thread)?.runs.len(), 1);
+    runtime.close().await
+}
