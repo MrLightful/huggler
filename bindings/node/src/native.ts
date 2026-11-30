@@ -24,7 +24,7 @@ function load(): Addon {
   // Present only in a source checkout after npm run build.
   const local = join(__dirname, "../npm", target, "huggler.node")
   if (existsSync(local)) return require(local)
-  const name = `@huggler/sdk-${target}`
+  const name = `huggler-${target}`
   let path: string
   try {
     path = require.resolve(name)

@@ -12,7 +12,7 @@ Pass `providerInstanceId` to `host.launch`, then call `host.send` on the idle th
 Use `for await` on the subscription. This observer prints committed assistant messages from the snapshot and then follows new ones until the caller aborts the signal. For live typing, also handle `outputDelta` and group partial text by `change.runId`.
 
 ```ts
-import type { Huggler, ThreadId } from "@huggler/sdk"
+import type { Huggler, ThreadId } from "huggler"
 
 async function followReplies(host: Huggler, thread: ThreadId, signal: AbortSignal) {
   const { snapshot, events } = await host.subscribe(thread, { signal })

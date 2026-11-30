@@ -24,6 +24,7 @@ jobs:
       matrix:
         include:
           - os: macos-15
+          - os: windows-2025
           - os: ubuntu-24.04
             container: rust:1.94.1-bookworm
     runs-on: ${{ matrix.os }}
@@ -41,7 +42,7 @@ jobs:
         with:
           node-version: '22'
       - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
-        if: runner.os == 'macOS'
+        if: runner.os != 'Linux'
         with:
           python-version: '3.12'
       - name: Install build prerequisites
@@ -59,8 +60,8 @@ jobs:
           npm run pack:local
       - name: Verify packed installs across Node versions
         run: |
-          sdk=(packages/huggler-sdk-[0-9]*.tgz)
-          binary=(packages/huggler-sdk-"$(node platform.cjs)"-*.tgz)
+          sdk=(packages/huggler-[0-9]*.tgz)
+          binary=(packages/huggler-"$(node platform.cjs)"-*.tgz)
           for version in 22.14.0 22 24.0.0 24 26.0.0 26; do
             npm exec --yes --package="node@$version" -- node scripts/test-consumer.mjs "${sdk[0]}" "${binary[0]}"
           done

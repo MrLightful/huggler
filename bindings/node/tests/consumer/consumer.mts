@@ -5,9 +5,10 @@ import { join, resolve } from "node:path"
 import { once } from "node:events"
 import { Worker } from "node:worker_threads"
 import { Huggler, HugglerError, commandId, threadId, eventCursor, runId, providerInstanceId,
-  type Run, type OpenOptions, type Subscription, type Change, type EventCursor, type HistoryCursor } from "@huggler/sdk"
+  type Run, type OpenOptions, type Subscription, type Change, type EventCursor, type HistoryCursor } from "huggler"
 
 const [, , phase, repo] = process.argv
+const python = process.env.HUGGLER_TEST_PYTHON!
 const recorded = providerInstanceId("recorded")
 const approval = providerInstanceId("approval")
 interface FixtureOptions extends OpenOptions {
@@ -20,8 +21,8 @@ const options: FixtureOptions = {
   storage: { worktreeWords: ["cedar", "maple"], databasePath: resolve("custom.sqlite"), worktreeRoot: { kind: "shared", path: resolve("trees") } },
   output: { version: "fixture-sdk" },
   instances: [
-    { id: recorded, driver: "codex", executable: resolve("codex"), home: resolve("codex-home") },
-    { id: approval, driver: "claudeAgent", executable: join(repo, "tests/fixtures/permission-acp.py") },
+    { id: recorded, driver: "codex", executable: python, args: ["-X", "utf8", resolve("replay-codex.py")], home: resolve("codex-home") },
+    { id: approval, driver: "claudeAgent", executable: python, args: ["-X", "utf8", join(repo, "tests/fixtures/permission-acp.py")] },
   ],
 }
 const checkout = realpathSync("project with spaces")
@@ -303,7 +304,7 @@ print(json.dumps({"id": request["id"], "error": {"code": -1, "message": "private
   const id = threadId("failed-handshake")
   let savedCursor: EventCursor
   const rt = await Huggler.open({ ...options, instances: [
-    ...options.instances!, { id: diagnostic, driver: "codex", executable: "python3", args: [resolve("diagnostic.py")], workspaceWrite: true },
+    ...options.instances!, { id: diagnostic, driver: "codex", executable: python, args: ["-X", "utf8", resolve("diagnostic.py")], workspaceWrite: true },
   ] })
   try {
     assert.equal((await rt.listProviderInstances()).find(p => p.id === diagnostic)?.workspaceWrite, true)
@@ -339,7 +340,7 @@ print(json.dumps({"id": request["id"], "error": {"code": -1, "message": "private
     { type: "task", task: { taskId: "t", parentThreadId: id, parentRunId: "r", childThreadId: "c",
       childRunId: "cr", resultRunId: "cr", result: diagnosticText, status: "failed", delivery: "pending" } },
   ]
-  execFileSync("python3", ["-c", `import json, sqlite3, sys
+  execFileSync(python, ["-c", `import json, sqlite3, sys
 with sqlite3.connect("custom.sqlite") as db:
     for change in json.load(sys.stdin):
         db.execute("INSERT INTO event(thread_id,change) VALUES(?,?)", (sys.argv[1], json.dumps(change)))`, id],
@@ -357,7 +358,7 @@ with sqlite3.connect("custom.sqlite") as db:
   } finally { await reader.close() }
 } else if (phase === "worker") {
   const worker = new Worker(`const { parentPort, workerData } = require('node:worker_threads')
-    require('@huggler/sdk').Huggler.open(workerData).then(async rt => {
+    require('huggler').Huggler.open(workerData).then(async rt => {
       const sub = await rt.subscribe('conversation')
       parentPort.postMessage('open')
       await sub.events.next()

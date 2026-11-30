@@ -1,4 +1,4 @@
-import type * as sdk from "@huggler/sdk"
+import type * as sdk from "huggler"
 
 // Native string IDs acquire a brand at the JS boundary. Keep literal unions
 // such as run statuses intact while checking the underlying wire values.

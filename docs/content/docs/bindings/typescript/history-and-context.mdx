@@ -8,7 +8,7 @@ description: Search a thread, page through results, and expand truncated message
 Use `host.listThreads()` for the list and `host.readThread(thread)` for a full snapshot. To search or page, call `host.readHistory` with the same query for each page. For example, to print full matches for “authentication” from newest page to oldest, use
 
 ```ts
-import type { HistoryCursor, Huggler, ThreadId } from "@huggler/sdk"
+import type { HistoryCursor, Huggler, ThreadId } from "huggler"
 
 async function printMatches(host: Huggler, thread: ThreadId) {
   let before: HistoryCursor | undefined

@@ -26,7 +26,8 @@ for line in sys.stdin:
     if method == "initialize":
         send(id=request_id, result={"protocolVersion": 1, "agentCapabilities": {"loadSession": True}})
     elif method in ("session/new", "session/load"):
-        assert Path(params["cwd"]).resolve() == Path.cwd()
+        # The host can resolve a checkout alias before launching the provider.
+        assert Path(params["cwd"]).samefile(Path.cwd())
         session = params.get("sessionId", "fixture-session")
         if method == "session/load":
             update("replayed history")

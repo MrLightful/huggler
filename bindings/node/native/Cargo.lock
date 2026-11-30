@@ -686,6 +686,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "unicode-segmentation",
  "url",
  "uuid",
 ]

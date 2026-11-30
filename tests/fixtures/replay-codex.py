@@ -41,6 +41,10 @@ while True:
     frame = substitute(entry["frame"])
     if entry["type"] == "expect_outbound":
         actual = json.loads(sys.stdin.readline())
+        if os.name == "nt" and frame.get("params", {}).get("cwd") == str(Path.cwd()):
+            # Rust canonical paths may have an extended-length prefix on Windows.
+            assert Path(actual["params"]["cwd"]).samefile(Path.cwd())
+            actual["params"]["cwd"] = str(Path.cwd())
         method = frame.get("method")
         # Provider-initiated requests use their own IDs, echoed by the host.
         if method and "id" in frame:
