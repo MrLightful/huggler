@@ -1,6 +1,6 @@
 {
   "name": "huggler-linux-x64-gnu",
-  "version": "0.0.1-preview.0",
+  "version": "0.0.1-preview.1",
   "license": "MIT",
   "os": [
     "linux"

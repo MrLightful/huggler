@@ -1,5 +1,6 @@
 """Build the SDK and host binary and pack both for offline installation."""
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -17,13 +18,16 @@ binary = sdk / "npm" / package_name
 destination = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else sdk / "packages"
 destination.mkdir(parents=True, exist_ok=True)
 manifest = "bindings/node/native/Cargo.toml"
-subprocess.run(["npm", "run", "build:release"], cwd=sdk, check=True)
+# npm's JavaScript entry point also works on Windows, where npm is a batch shim.
+npm_cli = os.environ.get("npm_execpath")
+npm = [os.environ.get("npm_node_execpath", "node"), npm_cli] if npm_cli else ["npm"]
+subprocess.run([*npm, "run", "build:release"], cwd=sdk, check=True)
 subprocess.run(["cargo", "fetch", "--locked", "--manifest-path", manifest], cwd=repo, check=True)
 
 
 def pack(location, required):
     packed = json.loads(subprocess.check_output(
-        ["npm", "pack", "--ignore-scripts", "--json", "--pack-destination", destination], cwd=location
+        [*npm, "pack", "--ignore-scripts", "--json", "--pack-destination", destination], cwd=location
     ))[0]
     files = {file["path"] for file in packed["files"]}
     if not required <= files:

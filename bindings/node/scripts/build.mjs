@@ -29,11 +29,15 @@ if (mac) {
 execFileSync("cargo", args, { cwd: sdk, env, stdio: "inherit" })
 const metadata = execFileSync("cargo", ["metadata", "--format-version", "1", "--no-deps", ...manifest], { cwd: sdk })
 const targetDir = JSON.parse(metadata).target_directory
-const library = mac ? "libhuggler_node.dylib" : "libhuggler_node.so"
+const libraries = {
+  "darwin-arm64": "libhuggler_node.dylib",
+  "linux-x64-gnu": "libhuggler_node.so",
+  "win32-x64-msvc": "huggler_node.dll",
+}
 const binary = resolve(sdk, "npm", platform, "huggler.node")
 // Replace the inode so macOS never reuses the previous binary's cached code signature.
 const staging = binary + "." + process.pid
-copyFileSync(resolve(targetDir, release ? "release" : "debug", library), staging)
+copyFileSync(resolve(targetDir, release ? "release" : "debug", libraries[platform]), staging)
 renameSync(staging, binary)
 execFileSync(process.execPath, ["-e", "require(process.argv[1])", binary], { stdio: "inherit" })
 copyFileSync(resolve(sdk, "../../LICENSE"), resolve(sdk, "LICENSE"))

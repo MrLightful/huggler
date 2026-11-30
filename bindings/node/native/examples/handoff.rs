@@ -10,16 +10,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     options.storage.database_path = dir.join("custom.sqlite");
     options.storage.worktree_root = huggler::WorktreeRoot::Shared(dir.join("trees"));
     options.output.version = "fixture-sdk".into();
-    let mut instance = ProviderInstance::new("recorded", Provider::Codex, dir.join("codex"));
+    let python = PathBuf::from(std::env::var_os("HUGGLER_TEST_PYTHON").expect("test Python path"));
+    let mut instance = ProviderInstance::new("recorded", Provider::Codex, &python);
+    instance.args = vec![
+        "-X".into(),
+        "utf8".into(),
+        dir.join("replay-codex.py")
+            .into_os_string()
+            .into_string()
+            .expect("UTF-8 fixture path"),
+    ];
     instance.home = Some(dir.join("codex-home"));
     options.instances.push(instance);
-    options.instances.push(ProviderInstance::new(
-        "approval",
-        Provider::ClaudeAgent,
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../tests/fixtures/permission-acp.py")
-            .canonicalize()?,
-    ));
     let rt = Huggler::open(options).await?;
     let thread = ThreadId("conversation".into());
     let snapshot = rt.read(&thread)?;

@@ -19,14 +19,14 @@ For distributable packages, install the Rust license documentation and notice ge
 rustup component add rust-docs
 cargo install --locked cargo-about --version 0.9.1 --features cli
 npm run pack:local
-npm test -- packages/huggler-0.0.1-preview.0.tgz packages/huggler-darwin-arm64-0.0.1-preview.0.tgz
+npm test -- packages/huggler-0.0.1-preview.1.tgz packages/huggler-darwin-arm64-0.0.1-preview.1.tgz
 ```
 
 The pack command writes the SDK and host binary packages under `bindings/node/packages/`. Substitute the Linux tarball name on Linux. On macOS the build uses Rust's bundled LLVM linker. With Xcode 27, install an SDK compatible with that linker and point `SDKROOT` to it. The build script detects the Command Line Tools macOS 26 SDK when available.
 
 ## Registry release
 
-Publish `huggler-darwin-arm64` and `huggler-linux-x64-gnu` at the exact versions required by the SDK before publishing `huggler`. Use the `preview` tag for preview releases and verify that a fresh registry install selects the native package for the host. Use an authenticated npm account for the first publish and configure trusted publishing for subsequent releases. [Package manifests](../bindings/node/npm) · [Consumer check](../bindings/node/scripts/test-consumer.mjs)
+Publish `huggler-darwin-arm64`, `huggler-linux-x64-gnu`, and `huggler-win32-x64-msvc` at the exact versions required by the SDK before publishing `huggler`. Use the `preview` tag for preview releases and verify that a fresh registry install selects the native package for the host. Use an authenticated npm account for the first publish and configure trusted publishing for subsequent releases. [Package manifests](../bindings/node/npm) · [Consumer check](../bindings/node/scripts/test-consumer.mjs)
 
 ## Verified workflows
 

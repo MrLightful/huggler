@@ -3,30 +3,36 @@ title: TypeScript quickstart
 description: Install the Node.js SDK preview, run a Codex turn, and recover the reply after reopening.
 ---
 
-Start in a TypeScript project with a Git working tree and a signed-in Codex CLI on your PATH. The example sends one prompt using that account. Use Node.js 22.14 or later in the 22 series, 24.x, or 26.x on Apple Silicon macOS or Linux x64 with glibc.
+Start in a TypeScript project with a Git working tree and a signed-in Codex CLI on your PATH. The example sends one prompt using that account. Use Node.js 22.14 or later in the 22 series, 24.x, or 26.x on Apple Silicon macOS, Linux x64 with glibc, or Windows x64.
 
 ## Install the preview
 
-For a preview published to npm, run
+To install the published preview, run
 
 ```sh
 npm install huggler@preview
 ```
 
-npm installs the native package for your platform as an optional dependency.
+npm installs the native package for your platform as an optional dependency. Windows x64 requires preview version 0.0.1-preview.1 or later.
 
 To install a local build, copy the SDK tarball and its matching native package into your project directory. See [Build the tarballs](#build-the-tarballs) to produce the files yourself.
 
 On Apple Silicon macOS, run
 
 ```sh
-npm install --ignore-scripts ./huggler-0.0.1-preview.0.tgz ./huggler-darwin-arm64-0.0.1-preview.0.tgz
+npm install --ignore-scripts ./huggler-0.0.1-preview.1.tgz ./huggler-darwin-arm64-0.0.1-preview.1.tgz
 ```
 
 On Linux x64 with glibc, run
 
 ```sh
-npm install --ignore-scripts ./huggler-0.0.1-preview.0.tgz ./huggler-linux-x64-gnu-0.0.1-preview.0.tgz
+npm install --ignore-scripts ./huggler-0.0.1-preview.1.tgz ./huggler-linux-x64-gnu-0.0.1-preview.1.tgz
+```
+
+On Windows x64, run
+
+```sh
+npm install --ignore-scripts ./huggler-0.0.1-preview.1.tgz ./huggler-win32-x64-msvc-0.0.1-preview.1.tgz
 ```
 
 ## Run one turn
