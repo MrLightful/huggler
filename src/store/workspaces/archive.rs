@@ -279,16 +279,12 @@ pub(in crate::store) fn restore_thread_checkout(
         ready: false,
     }
     .prepare()?;
-    if recreate {
-        if let Some(branch) = &saved.branch {
-            let branch_ref = format!("refs/heads/{branch}");
-            if git(repo, &["rev-parse", "--verify", &branch_ref])
-                .is_ok_and(|tip| tip == saved.commit)
-            {
-                // Git refuses to switch if the branch is claimed by another checkout.
-                // In that case the restored worktree stays detached at the saved tip.
-                let _ = git(path, &["switch", "--no-guess", "--", branch]);
-            }
+    if recreate && let Some(branch) = &saved.branch {
+        let branch_ref = format!("refs/heads/{branch}");
+        if git(repo, &["rev-parse", "--verify", &branch_ref]).is_ok_and(|tip| tip == saved.commit) {
+            // Git refuses to switch if the branch is claimed by another checkout.
+            // In that case the restored worktree stays detached at the saved tip.
+            let _ = git(path, &["switch", "--no-guess", "--", branch]);
         }
     }
     if path.canonicalize()? != path

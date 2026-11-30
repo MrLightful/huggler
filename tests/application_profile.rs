@@ -1551,7 +1551,7 @@ async fn worktree_sweep_handles_allocations_and_evicts_only_registered_idle_cach
     rt.set_build_cache_budget(Some(0))?;
     let report = rt.cleanup_orphaned_worktrees()?;
     assert_eq!(report.build_caches.bytes_remaining, 5);
-    assert_eq!(report.build_caches.removed, [external.clone()]);
+    assert_eq!(report.build_caches.removed, std::slice::from_ref(&external));
     assert!(!external.exists());
     assert_eq!(rt.managed_build_cache(&idle.root)?, external);
     assert!(idle.root.join(".env").exists());
