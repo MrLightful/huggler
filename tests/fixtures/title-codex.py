@@ -42,7 +42,17 @@ for line in sys.stdin:
                 "turnId": "title-turn",
                 "item": {"type": "agentMessage", "phase": "commentary", "text": "Writing a title"},
             })
-            if title is None:
+            if context.startswith("Check title truncation: "):
+                suffix = context.removeprefix("Check title truncation: ")
+                assert suffix in ("🇯🇵🇰🇷", "e\u0301")
+                notify("item/completed", {
+                    "turnId": "title-turn",
+                    "item": {"type": "agentMessage", "text": json.dumps({
+                        "title": "a" * 116 + suffix + " with trailing text",
+                    })},
+                })
+                notify("turn/completed", {"turn": {"id": "title-turn", "status": "completed"}})
+            elif title is None:
                 assert context.startswith("Investigate the login retry")
                 assert context.endswith("on slow connections")
                 assert len(context.encode()) <= 8000

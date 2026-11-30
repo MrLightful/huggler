@@ -5,7 +5,7 @@ pub(super) mod mcp_status;
 mod text_generation;
 use super::registry::ProviderInstance;
 use super::{
-    ChildInterrupt, CommandFrame, Control, Permissions, Turn, Update,
+    ChildInterrupt, CommandFrame, Control, Permissions, RunStop, Turn, Update,
     rpc::{Rpc, protocol},
 };
 use crate::{
@@ -216,6 +216,7 @@ impl Client {
                                 | "item/plan/delta"
                                 | "item/completed"
                                 | "turn/started"
+                                | "turn/plan/updated"
                                 | "turn/completed"
                                 | "item/commandExecution/requestApproval"
                                 | "item/fileChange/requestApproval"
@@ -299,6 +300,70 @@ impl Client {
         Ok(())
     }
 
+    async fn interrupt_pending_prompt(
+        &mut self,
+        thread: &NativeThreadId,
+        turn: &NativeTurnId,
+    ) -> Result<bool> {
+        let wire_id = self.next_id;
+        self.next_id += 1;
+        self.rpc
+            .write(json!({"id":wire_id,"method":"turn/interrupt","params":{
+                "threadId":thread,"turnId":turn
+            }}))
+            .await?;
+        let mut acknowledged = false;
+        let mut terminal = None;
+        loop {
+            let frame = self.read().await?;
+            let params = &frame["params"];
+            if frame["id"] == wire_id && frame.get("method").is_none() {
+                if frame.get("result").is_none() {
+                    return Ok(false);
+                }
+                acknowledged = true;
+            } else if params["threadId"] == thread.0 {
+                if prompt_activity(&frame, turn) {
+                    return Ok(false);
+                }
+                if frame["method"] == "turn/completed" && params["turn"]["id"] == turn.0 {
+                    terminal = Some(params["turn"].clone());
+                }
+            }
+            if acknowledged && let Some(terminal) = terminal {
+                return Ok(self.prompt_was_dropped(thread, turn, &terminal).await);
+            }
+        }
+    }
+
+    async fn prompt_was_dropped(
+        &mut self,
+        thread: &NativeThreadId,
+        turn: &NativeTurnId,
+        terminal: &Value,
+    ) -> bool {
+        if !interrupted_without_prompt_activity(terminal) {
+            return false;
+        }
+        match terminal["itemsView"].as_str() {
+            None if terminal.get("itemsView").is_none() => true,
+            Some("full") => true,
+            Some("notLoaded" | "summary") => {
+                // Lifecycle notifications can omit persisted user items.
+                let history = self.request("thread/turns/list", json!({
+                    "threadId": thread, "itemsView": "full", "limit": 1, "sortDirection": "desc"
+                })).await;
+                history.is_ok_and(|history| {
+                    let latest = &history["data"][0];
+                    latest["id"] == turn.0
+                        && latest["itemsView"] == "full"
+                        && interrupted_without_prompt_activity(latest)
+                })
+            }
+            _ => false,
+        }
+    }
+
     async fn converse(
         &mut self,
         turn: Turn,
@@ -306,6 +371,7 @@ impl Client {
         options: &ProviderInstance,
         mut permissions: Permissions<impl Fn(PermissionRequest) -> Result<()>>,
         mut controls: mpsc::UnboundedReceiver<Control>,
+        recovery: PromptRecovery<'_>,
     ) -> Result<()> {
         self.request("initialize", json!({
             "clientInfo":turn.output.client_info(),
@@ -440,12 +506,18 @@ impl Client {
         if let Some(tier) = &turn.model_options.service_tier {
             params["serviceTierForTurn"] = json!(tier);
         }
+        if *recovery.stop.borrow() != RunStop::Running {
+            return Err(Error::Interrupted);
+        }
         turn.submitting_prompt(&update)?;
         let started = self.request("turn/start", params).await?;
         let id = started
             .pointer("/turn/id")
             .and_then(Value::as_str)
             .ok_or_else(|| protocol("missing native turn ID"))?;
+        let mut prompt_observed = has_prompt_activity_items(&started["turn"]);
+        let native_thread = NativeThreadId(thread.to_owned());
+        let native_turn = NativeTurnId(id.to_owned());
         // Resume can emit the preceding turn's cumulative counters before acknowledging
         // turn/start. Without that baseline, the thread total cannot be attributed to this run.
         let baseline = if turn.resume.is_none() && turn.fork.is_none() {
@@ -466,7 +538,10 @@ impl Client {
                 )
                 .next_back()
         };
-        update(Update::Started(Some(NativeTurnId(id.to_owned()))))?;
+        match update(Update::Started(Some(native_turn.clone()))) {
+            Err(Error::Interrupted) if *recovery.stop.borrow() == RunStop::Hold => {}
+            result => result?,
+        }
         let mut answer = None;
         let mut proposed_plan = None;
         let mut pending = HashMap::<RequestId, PendingApproval>::new();
@@ -483,6 +558,18 @@ impl Client {
             let frame = match self.early.pop_front() {
                 Some(frame) => frame,
                 None => tokio::select! {
+                    held = async {
+                        recovery.stop.wait_for(|state| *state == RunStop::Hold).await.is_ok()
+                    } => {
+                        if !held {
+                            return Err(Error::Closed);
+                        }
+                        if foreground_complete || prompt_observed {
+                            return Err(Error::Interrupted);
+                        }
+                        *recovery.dropped = self.interrupt_pending_prompt(&native_thread, &native_turn).await?;
+                        return Err(Error::Interrupted);
+                    }
                     frame = self.read() => frame?,
                     control = controls.recv() => {
                         match control.ok_or(Error::Closed)? {
@@ -530,6 +617,24 @@ impl Client {
                 },
             };
             let p = &frame["params"];
+            let root_frame = p["threadId"] == thread;
+            let method = frame["method"].as_str();
+            if root_frame {
+                prompt_observed |= prompt_activity(&frame, &native_turn);
+                if method == Some("turn/completed")
+                    && p["turn"]["id"] == id
+                    && p["turn"]["status"] == "interrupted"
+                {
+                    // Check terminal evidence only when the stream showed no prompt activity.
+                    *recovery.dropped = !foreground_complete
+                        && *recovery.stop.borrow() == RunStop::Hold
+                        && !prompt_observed
+                        && self
+                            .prompt_was_dropped(&native_thread, &native_turn, &p["turn"])
+                            .await;
+                    return Err(Error::Interrupted);
+                }
+            }
             if !foreground_complete
                 && frame["method"] == "thread/tokenUsage/updated"
                 && p["threadId"] == thread
@@ -765,9 +870,6 @@ impl Client {
                     answer = p["item"]["text"].as_str().map(str::to_owned);
                 }
                 Some("turn/completed") if p["turn"]["id"] == id => {
-                    if p["turn"]["status"] == "interrupted" {
-                        return Err(Error::Interrupted);
-                    }
                     if p["turn"]["status"] == "failed"
                         && p["turn"]["error"]["codexErrorInfo"] == "usageLimitExceeded"
                     {
@@ -816,15 +918,55 @@ impl Client {
     }
 }
 
+fn has_prompt_activity_items(turn: &Value) -> bool {
+    turn["items"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|item| item["type"] != "contextCompaction"))
+}
+
+fn prompt_activity(frame: &Value, turn: &NativeTurnId) -> bool {
+    let params = &frame["params"];
+    match frame["method"].as_str() {
+        Some("turn/started") => {
+            params["turn"]["id"] == turn.0 && has_prompt_activity_items(&params["turn"])
+        }
+        Some("item/started" | "item/completed")
+            if params["item"]["type"] == "contextCompaction" =>
+        {
+            // Codex can compact the existing context before admitting the prompt.
+            false
+        }
+        Some(method)
+            if method.starts_with("item/")
+                || matches!(
+                    method,
+                    "mcpServer/elicitation/request" | "turn/plan/updated"
+                ) =>
+        {
+            params["turnId"] == turn.0
+        }
+        _ => false,
+    }
+}
+
+fn interrupted_without_prompt_activity(turn: &Value) -> bool {
+    turn["status"] == "interrupted" && turn["items"].is_array() && !has_prompt_activity_items(turn)
+}
+
+struct PromptRecovery<'a> {
+    stop: &'a mut watch::Receiver<RunStop>,
+    dropped: &'a mut bool,
+}
+
 pub(crate) async fn execute(
     options: &ProviderInstance,
     turn: Turn,
-    mut stop: watch::Receiver<bool>,
+    (mut stop, dropped): (watch::Receiver<RunStop>, &mut bool),
     update: impl Fn(Update) -> Result<()>,
     permissions: Permissions<impl Fn(PermissionRequest) -> Result<()>>,
     controls: mpsc::UnboundedReceiver<Control>,
 ) -> Result<()> {
-    if *stop.borrow() {
+    if *stop.borrow() != RunStop::Running {
         return Err(Error::Closed);
     }
     let mut client = Client {
@@ -832,10 +974,38 @@ pub(crate) async fn execute(
         next_id: 1,
         early: VecDeque::new(),
     };
-    let result = tokio::select! {
-        biased;
-        _ = stop.wait_for(|v| *v) => Err(Error::Closed),
-        answer = client.converse(turn, update,options,permissions,controls) => answer,
+    let result = {
+        let mut requested = stop.clone();
+        let conversation = client.converse(
+            turn,
+            update,
+            options,
+            permissions,
+            controls,
+            PromptRecovery {
+                stop: &mut stop,
+                dropped,
+            },
+        );
+        tokio::pin!(conversation);
+        tokio::select! {
+            biased;
+            hold = async {
+                requested.wait_for(|v| *v != RunStop::Running).await.is_ok_and(|state| *state == RunStop::Hold)
+            } => {
+                if hold {
+                    tokio::select! {
+                        biased;
+                        _ = requested.wait_for(|v| *v == RunStop::Cancel) => Err(Error::Closed),
+                        answer = tokio::time::timeout(std::time::Duration::from_secs(2), &mut conversation) =>
+                            answer.unwrap_or(Err(Error::Interrupted)),
+                    }
+                } else {
+                    Err(Error::Closed)
+                }
+            }
+            answer = &mut conversation => answer,
+        }
     };
     client.rpc.finish(result).await
 }

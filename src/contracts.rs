@@ -599,6 +599,18 @@ pub struct MessageFiles {
     pub names: Vec<String>,
 }
 
+/// The user message of a queued run. Read the original with `Huggler::read_message_body`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct QueuedMessage {
+    pub run_id: RunId,
+    pub message_id: MessageId,
+    /// Bounded message text or attachment caption.
+    pub preview: String,
+    pub truncated: bool,
+    /// Attachment filenames in selection order.
+    pub attachment_names: Vec<String>,
+}
+
 /// A bounded message preview. Fetch the original with `Huggler::read_message`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HistoryItem {
@@ -620,6 +632,13 @@ pub struct HistoryPage {
     pub messages: Vec<HistoryItem>,
     pub older: Option<HistoryCursor>,
     pub sequence: i64,
+}
+
+/// A history page and activity for the runs represented by its messages.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HistoryActivityPage {
+    pub history: HistoryPage,
+    pub activity: Vec<RunActivity>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

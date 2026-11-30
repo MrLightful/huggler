@@ -348,6 +348,66 @@ async fn process_loss_recovers_a_claimed_turn_without_reissuing_it() {
 }
 
 #[tokio::test]
+async fn queued_message_previews_track_delivery_order_and_edits() -> Result<()> {
+    let temp = tempdir()?;
+    let (rt, first) = start_stalled(temp.path()).await;
+    let thread = &first.thread_id;
+    let command = |id: &str, action| Command {
+        id: CommandId(id.into()),
+        thread_id: thread.clone(),
+        action,
+    };
+    assert!(rt.queued_messages(thread)?.is_empty());
+
+    let text = format!("{}🦀", "a".repeat(4095));
+    let plain = rt.dispatch(command("plain", Action::Enqueue { text: text.clone() }))?;
+    let attached = rt.dispatch(command(
+        "attached",
+        Action::EnqueueAttachments {
+            text,
+            files: vec![TextAttachment {
+                name: "notes.txt".into(),
+                content: "attachment body".into(),
+            }],
+        },
+    ))?;
+    let queued = rt.queued_messages(thread)?;
+    assert_eq!(queued.len(), 2);
+    assert_eq!(queued[0].message_id, plain.message_id.unwrap());
+    assert_eq!(queued[1].message_id, attached.message_id.unwrap());
+    assert_eq!(queued[0].preview, "a".repeat(4095));
+    assert_eq!(queued[1].preview, queued[0].preview);
+    assert!(queued.iter().all(|item| item.truncated));
+    assert!(queued[0].attachment_names.is_empty());
+    assert_eq!(queued[1].attachment_names, ["notes.txt"]);
+
+    rt.dispatch(command(
+        "move",
+        Action::MoveQueued {
+            run: queued[1].run_id.clone(),
+            before: Some(queued[0].run_id.clone()),
+        },
+    ))?;
+    assert_eq!(
+        rt.queued_messages(thread)?,
+        [queued[1].clone(), queued[0].clone()]
+    );
+    rt.dispatch(command(
+        "edit",
+        Action::EditQueued {
+            run: queued[1].run_id.clone(),
+            text: "edited".into(),
+        },
+    ))?;
+    let edited = rt.queued_messages(thread)?.remove(0);
+    assert_eq!(edited.message_id, queued[1].message_id);
+    assert_eq!(edited.preview, "edited");
+    assert!(edited.attachment_names.is_empty());
+    assert!(!edited.truncated);
+    rt.close().await
+}
+
+#[tokio::test]
 async fn bounded_history_and_retained_replay_match_the_reopened_snapshot() -> Result<()> {
     let temp = tempdir()?;
     let (rt, first) = start_stalled(temp.path()).await;
@@ -359,9 +419,10 @@ async fn bounded_history_and_retained_replay_match_the_reopened_snapshot() -> Re
         action,
     };
     // Place a multibyte scalar at the preview boundary and a literal search hit after NUL.
-    let huge = format!("{}🦀\0{}_% HIT", "a".repeat(4095), "b".repeat(300_000));
+    let huge = format!("{}🦀\0{}_% HIT Éabc", "a".repeat(4095), "b".repeat(300_000));
+    let mut older_match_id = None;
     for i in 0..69 {
-        rt.dispatch(command(
+        let receipt = rt.dispatch(command(
             format!("q-{i}"),
             Action::Enqueue {
                 text: if i == 12 {
@@ -371,6 +432,9 @@ async fn bounded_history_and_retained_replay_match_the_reopened_snapshot() -> Re
                 },
             },
         ))?;
+        if i == 12 {
+            older_match_id = receipt.message_id;
+        }
     }
     let with_file = rt.dispatch(command(
         "q-69".into(),
@@ -382,6 +446,18 @@ async fn bounded_history_and_retained_replay_match_the_reopened_snapshot() -> Re
             }],
         },
     ))?;
+    let search = rt.history_with_activity(thread, None, "_% hit", 1)?;
+    let cursor = search.history.older.as_ref().unwrap();
+    assert_eq!(
+        Some(&search.history.messages[0].message.id),
+        with_file.message_id.as_ref()
+    );
+    let older_match = rt.history_with_activity(thread, Some(cursor), "_% hit", 1)?;
+    assert_eq!(
+        Some(&older_match.history.messages[0].message.id),
+        older_match_id.as_ref()
+    );
+    assert!(older_match.history.older.is_none());
     let attached = rt
         .detail(thread, None, "", 1)?
         .history
@@ -421,7 +497,7 @@ async fn bounded_history_and_retained_replay_match_the_reopened_snapshot() -> Re
         Err(Error::NotFound(_))
     ));
     assert!(matches!(
-        rt.detail(thread, Some(&old), "", 3),
+        rt.history_with_activity(thread, Some(&old), "", 3),
         Err(Error::HistoryChanged)
     ));
     let changed = rt.wait_for_change(thread, snapshot.cursor).await?;
@@ -449,6 +525,19 @@ async fn bounded_history_and_retained_replay_match_the_reopened_snapshot() -> Re
     assert!(found[0].truncated);
     assert_eq!(found[0].message.text.len(), 4095);
     assert_eq!(rt.read_message(thread, &found[0].message.id)?.text, huge);
+    for query in ["🦀\0b", "ÉABC"] {
+        let matches = rt.history_with_activity(thread, None, query, 2)?;
+        assert_eq!(matches.history.messages[0].message.id, found[0].message.id);
+        assert_eq!(matches.history.messages.len(), 1);
+    }
+    for query in ["éabc", "_x hit", "hit Éabcd"] {
+        assert!(
+            rt.history_with_activity(thread, None, query, 2)?
+                .history
+                .messages
+                .is_empty()
+        );
+    }
     let mut pages = Vec::new();
     let mut cursor = None;
     loop {

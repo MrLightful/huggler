@@ -714,6 +714,7 @@ dependencies = [
  "hmac",
  "libc",
  "lopdf",
+ "memchr",
  "mime_guess",
  "reqwest",
  "rmcp",

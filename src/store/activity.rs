@@ -199,19 +199,28 @@ impl Database {
                 ELSE 'tool' END AS kind
              FROM ({ENTRIES})"
         );
+        // Rank activity without copying tool trace payloads into the window sorts.
+        // Look up the selected native items by rowid for the preview.
         let mut live_items = self.db.prepare(&format!(
-            "{ONE_RUN}, ranked AS (
-                SELECT item, kind,
+            "{ONE_RUN}, metadata AS MATERIALIZED (
+                SELECT position, native, kind,
+                    CASE WHEN native=0 THEN item END AS fallback_command_item,
+                    json_extract(item,'$.status')='failed' AS failed
+                FROM ({classified})
+             ), ranked AS (
+                SELECT position, native, kind, fallback_command_item,
                     row_number() OVER recent AS rank,
                     row_number() OVER (PARTITION BY kind ORDER BY native DESC,position DESC) AS kind_rank,
                     count(*) OVER () AS total,
                     sum(kind='tool') OVER () AS tools,
                     sum(kind='message') OVER () AS messages,
-                    sum(kind='tool' AND json_extract(item,'$.status')='failed') OVER () AS failed
-                FROM ({classified})
+                    sum(kind='tool' AND failed) OVER () AS failed
+                FROM metadata
                 WINDOW recent AS (ORDER BY native DESC,position DESC)
              )
-             SELECT {SUMMARY},total,tools,messages,failed FROM ranked
+             SELECT CASE WHEN native=0 THEN fallback_command_item ELSE {SUMMARY} END,
+                    total,tools,messages,failed
+             FROM ranked LEFT JOIN run_activity a ON native=1 AND a.rowid=position
              WHERE rank<=?2 OR (kind_rank=1 AND kind<>'compaction') ORDER BY rank DESC"
         ))?;
         let mut total_counts = self.db.prepare(&format!(
@@ -344,6 +353,24 @@ mod tests {
                 Default::default(),
             ),
         )?;
+        for item in ["legacy-command", "commentary"] {
+            db.update(
+                &thread,
+                &run,
+                Update::CommandOutput {
+                    item: item.into(),
+                    frame: crate::providers::CommandFrame::Append("output".into()),
+                },
+            )?;
+        }
+        let detail = db.detail(&thread, None, "", 32)?;
+        let items = &detail.activity[0].items;
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, "legacy-command");
+        assert_eq!(items[0].kind, ActivityKind::Command);
+        assert_eq!(items[0].status, ActivityStatus::Unknown);
+        assert_eq!(items[1].id, "commentary");
+        assert_eq!(items[1].kind, ActivityKind::Commentary);
         for index in 0..70 {
             db.update(
                 &thread,
@@ -372,7 +399,7 @@ mod tests {
         assert_eq!(
             activity.counts,
             Some(ActivityCounts {
-                tools: 70,
+                tools: 71,
                 messages: 1,
                 failed: 1
             })
@@ -390,7 +417,7 @@ mod tests {
             &run,
             Update::Finalizing("Checked the patch".into()),
         )?;
-        db.finish(&thread, &run, Ok(()))?;
+        db.finish(&thread, &run, Ok(()), false)?;
         let settled = db.detail(&thread, None, "", 32)?;
         let saved = &settled.activity[0];
         assert_eq!(saved.status, RunStatus::Completed);
@@ -400,9 +427,10 @@ mod tests {
         assert_eq!(saved.items.first().unwrap().id, "tool-6");
         assert_eq!(saved.items.last().unwrap().id, "tool-69");
         let traces = db.tool_traces(&thread, None, 71)?;
-        assert_eq!(traces.len(), 70);
-        assert_eq!(traces.last().unwrap().item.id, "tool-0");
-        assert_eq!(traces.last().unwrap().item.status, ActivityStatus::Failed);
+        assert_eq!(traces.len(), 71);
+        assert_eq!(traces[69].item.id, "tool-0");
+        assert_eq!(traces[69].item.status, ActivityStatus::Failed);
+        assert_eq!(traces[70].item.id, "legacy-command");
         assert_eq!(traces[0].source, ToolTraceSource::Unknown);
         assert!(
             db.tool_traces(&thread, Some(ToolTraceSource::Mcp), 71)?

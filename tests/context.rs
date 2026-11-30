@@ -1139,6 +1139,20 @@ async fn command_output_is_scoped_bounded_and_available_after_reopen() -> Result
     assert!(messages[1].timestamp_ms.unwrap() >= messages[0].timestamp_ms.unwrap());
     assert!(messages[1].turn_duration_ms.unwrap() >= 0);
     assert_eq!(messages[1].turn_duration_ms, messages[0].turn_duration_ms);
+    let first_page = rt.history_with_activity(&thread, None, "", 1)?;
+    assert_eq!(first_page.history.messages[0].message, messages[1].message);
+    assert_eq!(first_page.activity, settled.activity);
+    let cursor = first_page.history.older.as_ref().unwrap();
+    assert!(matches!(
+        rt.history_with_activity(&thread, Some(cursor), "different query", 1),
+        Err(Error::Invalid(_))
+    ));
+    let older = rt.history_with_activity(&thread, Some(cursor), "", 1)?;
+    assert_eq!(older.history.messages[0].message, messages[0].message);
+    assert!(older.history.older.is_none());
+    assert_eq!(older.activity, settled.activity);
+    let unmatched = rt.history_with_activity(&thread, None, "no matching message", 1)?;
+    assert!(unmatched.history.messages.is_empty() && unmatched.activity.is_empty());
     let activity = settled.activity;
     let items = &activity[0].items;
     assert_eq!(
@@ -1393,6 +1407,15 @@ async fn mixed_attachments_survive_a_held_queue_and_reach_the_provider() -> Resu
     let rt = Huggler::open(reopen).await?;
     assert_eq!(rt.dispatch(queue)?, receipt);
     let message = receipt.message_id.as_ref().unwrap();
+    let queue = rt.queued_messages(&thread)?;
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].message_id, *message);
+    assert!(queue[0].preview.is_empty());
+    assert!(!queue[0].truncated);
+    assert_eq!(
+        queue[0].attachment_names.iter().collect::<Vec<_>>(),
+        files.iter().map(|file| &file.name).collect::<Vec<_>>()
+    );
     let row = rt
         .detail(&thread, None, "report.pdf", 8)?
         .history

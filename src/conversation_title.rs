@@ -1,5 +1,6 @@
 use crate::{Error, Result, ThreadId};
 use serde_json::json;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// A snapshot of a conversation title for conditional updates in the originating database.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -93,6 +94,16 @@ pub(crate) fn normalize(raw: &str) -> Option<String> {
     if title.chars().count() <= MAX_TITLE_CHARS {
         return Some(title);
     }
-    let kept: String = title.chars().take(MAX_TITLE_CHARS - 3).collect();
-    Some(format!("{}...", kept.trim_end()))
+    const ELLIPSIS: &str = "...";
+    let mut remaining = MAX_TITLE_CHARS - ELLIPSIS.len();
+    let mut end = 0;
+    for grapheme in title.graphemes(true) {
+        let length = grapheme.chars().count();
+        let Some(budget) = remaining.checked_sub(length) else {
+            break;
+        };
+        remaining = budget;
+        end += grapheme.len();
+    }
+    Some(format!("{}{ELLIPSIS}", title[..end].trim_end()))
 }

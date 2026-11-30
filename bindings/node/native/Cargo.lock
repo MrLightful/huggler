@@ -675,6 +675,7 @@ dependencies = [
  "base64 0.22.1",
  "libc",
  "lopdf",
+ "memchr",
  "mime_guess",
  "reqwest",
  "rmcp",

@@ -1,6 +1,6 @@
 //! Pi process RPC. Resume requires both the session file and its embedded identity.
 use super::{
-    Turn, Update,
+    RunStop, Turn, Update,
     probe::{ModelDetails, ProviderReport},
     rpc::{Rpc, protocol},
 };
@@ -97,7 +97,7 @@ pub(super) async fn probe(
 pub(crate) async fn execute(
     instance: &ProviderInstance,
     turn: Turn,
-    mut stop: watch::Receiver<bool>,
+    mut stop: watch::Receiver<RunStop>,
     update: impl Fn(Update) -> Result<()>,
 ) -> Result<()> {
     let mut cmd = command(instance)?;
@@ -120,7 +120,7 @@ pub(crate) async fn execute(
     let mut rpc = Rpc::open(cmd, &turn.cwd, &turn.output)?;
     let result = tokio::select! {
         biased;
-        _=stop.wait_for(|s|*s)=>Err(Error::Closed),
+        _=stop.wait_for(|s| *s != RunStop::Running)=>Err(Error::Closed),
         r=converse(&mut rpc,&turn,update)=>r,
     };
     rpc.finish(result).await
