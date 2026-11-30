@@ -107,7 +107,7 @@ impl Database {
         if path.canonicalize()? != path
             || !fs::symlink_metadata(path.join(".git"))?.is_file()
             || worktree::common_dir(path)? != checkout.common_dir
-            || git(path, &["rev-parse", "--show-prefix"])? != ""
+            || !git(path, &["rev-parse", "--show-prefix"])?.is_empty()
         {
             return Err(Error::Invalid(
                 "expected the registered Git worktree root".into(),
