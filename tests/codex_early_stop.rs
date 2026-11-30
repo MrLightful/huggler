@@ -120,7 +120,8 @@ async fn check_stop_and_resume(scenario: &str) -> Result<()> {
             // A held follow-up from the previous schema must still be resumable.
             rusqlite::Connection::open(options.state_dir.join(&options.storage.database_path))?
                 .execute_batch(
-                    "ALTER TABLE turn_effect DROP COLUMN stop_hold;
+                    "DROP TABLE workspace_launch;
+                     ALTER TABLE turn_effect DROP COLUMN stop_hold;
                      ALTER TABLE turn_effect DROP COLUMN retry_inline_context;
                      ALTER TABLE turn_effect DROP COLUMN submitted_app_context;
                      PRAGMA user_version=44;",

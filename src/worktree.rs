@@ -214,6 +214,42 @@ pub(crate) fn attach_new_branch(
     result
 }
 
+#[cfg(feature = "application")]
+pub(crate) fn ensure_launch_branch(
+    cwd: &Path,
+    naming: crate::workspace::WorktreeBranch<'_>,
+    branch: &str,
+    reserve_replacement: impl FnOnce(&str) -> Result<()>,
+) -> Result<()> {
+    // A previous attempt may have attached the branch before the receipt committed.
+    let current = git(cwd, &["branch", "--show-current"])?;
+    if current == branch {
+        return Ok(());
+    }
+    if !current.is_empty() {
+        return Err(Error::Invalid(
+            "launch checkout is on a different branch".into(),
+        ));
+    }
+    let exact = crate::workspace::WorktreeBranch::Exact(branch);
+    let result = attach_new_branch(cwd, exact, branch);
+    if result.is_err()
+        && let crate::workspace::WorktreeBranch::FromTitle(title) = naming
+        && let Ok(refs) = LocalBranches::read(cwd)
+        && refs.conflicts(branch)
+        && git(cwd, &["branch", "--show-current"]).is_ok_and(|current| current.is_empty())
+    {
+        let replacement = refs.suggest(title);
+        reserve_replacement(&replacement)?;
+        return attach_new_branch(
+            cwd,
+            crate::workspace::WorktreeBranch::Exact(&replacement),
+            &replacement,
+        );
+    }
+    result
+}
+
 fn checkout_info(cwd: &Path, extra_args: &[&str]) -> Result<String> {
     let mut args = vec![
         "rev-parse",
@@ -378,6 +414,46 @@ mod tests {
     use super::*;
     use crate::{Action, Command as HostCommand, CommandId, ThreadId, store::Database};
     use std::fs;
+
+    #[cfg(feature = "application")]
+    #[test]
+    fn launch_reserves_replacement_before_switching_to_it() -> Result<()> {
+        use crate::workspace::WorktreeBranch;
+        let dir = tempfile::tempdir()?;
+        let repo = dir.path().canonicalize()?;
+        git(&repo, &["init", "-q"])?;
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.test",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "Initial",
+            ],
+        )?;
+        let naming = WorktreeBranch::FromTitle("Topic");
+        let original = resolve_new_branch(&repo, naming)?;
+        git(&repo, &["switch", "--detach"])?;
+        git(&repo, &["branch", &original])?;
+        let mut reserved = None;
+        ensure_launch_branch(&repo, naming, &original, |replacement| {
+            assert_eq!(git(&repo, &["branch", "--show-current"])?, "");
+            reserved = Some(replacement.to_owned());
+            Ok(())
+        })?;
+        assert_eq!(reserved.as_deref(), Some("huggler/topic-2"));
+        assert_eq!(
+            git(&repo, &["branch", "--show-current"])?,
+            "huggler/topic-2"
+        );
+        Ok(())
+    }
 
     #[test]
     fn worktree_recovery_prepares_the_reserved_commit_before_provider_claim() -> Result<()> {
