@@ -8,18 +8,18 @@ import platformTarget from "../platform.cjs"
 
 const sdk = fileURLToPath(new URL("../", import.meta.url))
 const repo = resolve(sdk, "../..")
-const dir = mkdtempSync(join(tmpdir(), "huggler-consumer-"))
 const target = platformTarget()
 const windows = process.platform === "win32"
 const npmCli = process.env.npm_execpath
-const npm = npmCli ? [process.execPath, npmCli] : ["npm"]
-const python = execFileSync(windows ? "python" : "python3", ["-c", "import sys; print(sys.executable)"], {
+const [npmCommand, ...npmArgs] = npmCli ? [process.execPath, npmCli] : ["npm"]
+const python = execFileSync(windows ? "python" : "python3", ["-X", "utf8", "-c", "import sys; print(sys.executable)"], {
   encoding: "utf8",
 }).trim()
 const fixtureEnv = { ...process.env, HUGGLER_TEST_PYTHON: python }
+const dir = mkdtempSync(join(tmpdir(), "huggler-consumer-"))
 const run = (bin, args, cwd = dir, env = process.env) => execFileSync(bin, args, { cwd, env, stdio: "inherit", timeout: 90000 })
 function pack(cwd) {
-  const result = execFileSync(npm[0], [...npm.slice(1), "pack", "--json", "--ignore-scripts", "--pack-destination", dir], { cwd })
+  const result = execFileSync(npmCommand, [...npmArgs, "pack", "--json", "--ignore-scripts", "--pack-destination", dir], { cwd })
   return join(dir, JSON.parse(result)[0].filename)
 }
 
@@ -28,7 +28,7 @@ try {
   const supplied = process.argv.slice(2)
   if (supplied.length !== 0 && supplied.length !== 2) throw new Error("Expected SDK and platform tarballs")
   const packages = supplied.length ? supplied.map(file => resolve(file)) : [sdk, join(sdk, "npm", target)].map(pack)
-  run(npm[0], [...npm.slice(1), "install", "--ignore-scripts", "--offline", "--no-audit", "--no-fund", ...packages])
+  run(npmCommand, [...npmArgs, "install", "--ignore-scripts", "--offline", "--no-audit", "--no-fund", ...packages])
   cpSync(join(sdk, "tests/consumer"), dir, { recursive: true })
   const compiler = [join(sdk, "node_modules/typescript/bin/tsc"), "--strict", "--target", "ES2022",
     "--module", "Node16", "--types", "node", "--typeRoots", join(sdk, "node_modules/@types")]
