@@ -1,6 +1,6 @@
 //! Muse Session Protocol over a dedicated stdio host.
 use super::{
-    Turn, Update,
+    RunStop, Turn, Update,
     probe::{ProviderReport, ids},
     rpc::{Rpc, protocol},
 };
@@ -62,7 +62,7 @@ fn command_id() -> String {
 pub(crate) async fn execute(
     instance: &ProviderInstance,
     turn: Turn,
-    mut stop: watch::Receiver<bool>,
+    mut stop: watch::Receiver<RunStop>,
     update: impl Fn(Update) -> Result<()>,
 ) -> Result<()> {
     let run = async {
@@ -209,5 +209,5 @@ pub(crate) async fn execute(
         })?))?;
         rpc.finish(Ok(())).await
     };
-    tokio::select! {biased; _=stop.wait_for(|s|*s)=>Err(Error::Closed),r=run=>r}
+    tokio::select! {biased; _=stop.wait_for(|s| *s != RunStop::Running)=>Err(Error::Closed),r=run=>r}
 }

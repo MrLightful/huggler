@@ -266,6 +266,10 @@ impl Database {
                 if status == "queued" {
                     Self::finish_tx(&self.output, &tx, &child, &run, Err(Error::Interrupted))?;
                 } else {
+                    tx.execute(
+                        "UPDATE turn_effect SET stop_hold=NULL WHERE run_id=?",
+                        [&run.0],
+                    )?;
                     stops.push(run);
                 }
             }

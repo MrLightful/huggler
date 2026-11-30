@@ -39,6 +39,13 @@ pub(crate) enum Control {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunStop {
+    Running,
+    Cancel,
+    Hold,
+}
+
 pub(crate) struct AgentTools {
     pub url: String,
     pub token: String,

@@ -149,6 +149,8 @@ A host should normally use launch, send, stop and the other management operation
 
 Huggler Desktop owns merged-PR automatic settlement: enabled by default, it polls idle local conversations every minute through the existing GitHub status adapter and dispatches `Action::SetSettled`. The General setting persists an opt-out. The library validates settlement against concurrent work. This policy does not remove worktrees or change remote-machine conversations.
 
+When a host stops a Codex thread, the adapter can use the native app-server interrupt to confirm that an acknowledged turn ended before the provider recorded its prompt. Huggler returns the original local prompt to the held queue and preserves its run and message IDs. `resume_queue` releases it in queue order, including after reopening the database. The scripted, unversioned Codex app-server fixture verifies this fallback over JSON-RPC stdio and checks that admitted and ambiguous prompts are not resent. [Upstream Codex replay](https://github.com/pingdotgg/t3code/commit/1d015a3794a6e5fcb96b969fe1addef43e8c8aae) · [Huggler consumer test](../tests/codex_early_stop.rs)
+
 | Responsibility | Wire command discriminants | Behavior to preserve |
 | --- | --- | --- |
 | Thread lifecycle | `thread.create`, `thread.archive`, `thread.unarchive`, `thread.delete` | Create a durable address, move to/from archive, delete and clean up dependent resources. Cover conditional deletion and living forks. |

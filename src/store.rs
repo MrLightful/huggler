@@ -26,7 +26,7 @@ mod usage_limits;
 mod workspaces;
 use crate::{
     contracts::*,
-    providers::{Turn, Update},
+    providers::{RunStop, Turn, Update},
     worktree::Worktree,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
@@ -117,7 +117,7 @@ pub(crate) type RunJob = (ThreadId, RunId);
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct DispatchWork {
     pub start: Vec<RunJob>,
-    pub stop: Vec<RunId>,
+    pub stop: Vec<(RunId, RunStop)>,
     pub steer: Option<(RunId, String)>,
 }
 
@@ -166,6 +166,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/042.sql"),
     include_str!("../migrations/043.sql"),
     include_str!("../migrations/044.sql"),
+    include_str!("../migrations/045.sql"),
 ];
 
 const RUN_FIELDS: &str = "id, ordinal, status, native_turn, error, queue_held, delivery_slot, usage_limit_reset_at, prompt_suggestion, started_at_ms";
@@ -928,7 +929,7 @@ impl Database {
                 }
                 receipt.run_id = Some(id);
                 receipt.message_id = Some(msg);
-                work.stop.push(active.clone());
+                work.stop.push((active.clone(), RunStop::Cancel));
             }
             Action::EditQueued { run, text } => {
                 let (msg, seq) = queue::edit(&tx, thread, run, text)?;
@@ -1014,8 +1015,8 @@ impl Database {
         {
             return Err(Error::Interrupted);
         }
-        let (mut turn, message) = tx.query_row(
-            "SELECT coalesce(t.worktree_path,p.root),t.name,m.text,e.model,t.native_thread,t.provider,m.origin,e.plan_mode,t.provider_instance,m.id,e.model_effort,e.model_service_tier FROM run r
+        let (mut turn, message, retry_inline, session_reset) = tx.query_row(
+            "SELECT coalesce(t.worktree_path,p.root),t.name,m.text,e.model,t.native_thread,t.provider,m.origin,e.plan_mode,t.provider_instance,m.id,e.model_effort,e.model_service_tier,e.retry_inline_context,t.session_reset>0 FROM run r
              JOIN turn_effect e ON e.run_id=r.id
              JOIN thread t ON t.id=r.thread_id JOIN project p ON p.id=t.project
              JOIN message m ON m.run_id=r.id WHERE r.id=? AND m.role='user'",
@@ -1040,7 +1041,7 @@ impl Database {
                     model: r.get(3)?,
                     model_options: ModelOptions { effort: r.get(10)?, service_tier: r.get(11)? },
                     resume: r.get::<_, Option<String>>(4)?.map(NativeThreadId),
-                }, MessageId(r.get(9)?)))
+                }, MessageId(r.get(9)?), r.get::<_, bool>(12)?, r.get::<_, bool>(13)?))
             },
         )?;
         let scope: String = tx
@@ -1069,15 +1070,15 @@ impl Database {
         if let Some(thread) = thread {
             turn.resume = None;
             event(&tx, &thread, Change::SessionReset)?;
-        } else if !tx
-            .prepare(
-                "SELECT 1 FROM thread t JOIN run r ON r.thread_id=t.id
-                               WHERE r.id=? AND t.session_reset>0",
-            )?
-            .exists([&id.0])?
-        {
+        } else if retry_inline || (!session_reset && turn.resume.is_none()) {
             imports::prepare(&tx, id, &mut turn)?;
             context::prepare(&tx, id, &scope, &mut turn)?;
+            if turn.provider == Provider::Codex && !retry_inline {
+                tx.execute(
+                    "UPDATE turn_effect SET retry_inline_context=1 WHERE run_id=?",
+                    [&id.0],
+                )?;
+            }
         }
         #[cfg(feature = "application")]
         if let Some(context) = tx.query_row(
@@ -1136,6 +1137,14 @@ impl Database {
         let tx = self.db.transaction()?;
         match update {
             Update::SubmittingAppContext => {
+                tx.execute(
+                    "UPDATE turn_effect SET submitted_app_context=(
+                        SELECT content FROM app_context WHERE thread=?1 AND claimed_run=?2
+                    ) WHERE run_id=?2 AND EXISTS(
+                        SELECT 1 FROM thread WHERE id=?1 AND provider='codex'
+                    )",
+                    params![thread.0, id.0],
+                )?;
                 tx.execute("DELETE FROM app_context WHERE thread=? AND claimed_run=?", params![thread.0, id.0])?;
             }
             Update::Steer(command,outcome) => steering::settle(&tx, thread,id,&command,outcome)?,
@@ -1313,9 +1322,7 @@ impl Database {
         id: &RunId,
         result: Result<()>,
     ) -> Result<()> {
-        Self::expire_permissions(tx, thread, id, None, None)?;
-        questions::expire_run(tx, thread, id)?;
-        steering::disconnect(tx, thread, id)?;
+        Self::close_turn_requests(tx, thread, id)?;
         // Waiting and the final answer commit together. A cleanup error or a
         // process exit after this point cannot undo provider completion.
         if let Err(Error::UsageLimit { reset_at, .. }) = &result {
@@ -1334,7 +1341,19 @@ impl Database {
         Ok(())
     }
 
-    pub fn finish(&mut self, thread: &ThreadId, id: &RunId, result: Result<()>) -> Result<()> {
+    fn close_turn_requests(tx: &Transaction<'_>, thread: &ThreadId, id: &RunId) -> Result<()> {
+        Self::expire_permissions(tx, thread, id, None, None)?;
+        questions::expire_run(tx, thread, id)?;
+        steering::disconnect(tx, thread, id)
+    }
+
+    pub fn finish(
+        &mut self,
+        thread: &ThreadId,
+        id: &RunId,
+        result: Result<()>,
+        prompt_dropped: bool,
+    ) -> Result<()> {
         let tx = self.db.transaction()?;
         native_children::disconnect(&tx, Some(id))?;
         // A foreground turn may have already completed while its native children continued.
@@ -1344,7 +1363,11 @@ impl Database {
             |r| r.get(0),
         )?;
         if unfinished {
-            Self::finish_tx(&self.output, &tx, thread, id, result)?;
+            if prompt_dropped && interrupts::requeue_dropped_prompt(&tx, thread, id)? {
+                Self::close_turn_requests(&tx, thread, id)?;
+            } else {
+                Self::finish_tx(&self.output, &tx, thread, id, result)?;
+            }
         }
         tx.execute("DELETE FROM agent_grant WHERE run_id=?", [&id.0])?;
         Ok(tx.commit()?)

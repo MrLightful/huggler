@@ -2,7 +2,7 @@
 mod children;
 use super::registry::ProviderInstance;
 use super::{
-    Control, Permissions, Turn, Update,
+    Control, Permissions, RunStop, Turn, Update,
     rpc::{Rpc, protocol},
 };
 use crate::{
@@ -269,12 +269,12 @@ fn result(frame: &Value, id: u64, method: &str) -> Result<Value> {
 pub(crate) async fn execute(
     options: &ProviderInstance,
     turn: Turn,
-    mut stop: watch::Receiver<bool>,
+    mut stop: watch::Receiver<RunStop>,
     update: impl Fn(Update) -> Result<()>,
     mut permissions: Permissions<impl Fn(PermissionRequest) -> Result<()>>,
     mut controls: mpsc::UnboundedReceiver<Control>,
 ) -> Result<()> {
-    if *stop.borrow() {
+    if *stop.borrow() != RunStop::Running {
         return Err(Error::Closed);
     }
     let mut rpc = Rpc::spawn(options, &[], &turn)?;
@@ -477,7 +477,7 @@ pub(crate) async fn execute(
     };
     let outcome = tokio::select! {
         biased;
-        _ = stop.wait_for(|s|*s) => Err(Error::Closed),
+        _ = stop.wait_for(|s| *s != RunStop::Running) => Err(Error::Closed),
         result = conversation => result,
     };
     rpc.finish(outcome).await

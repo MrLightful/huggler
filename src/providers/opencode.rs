@@ -1,7 +1,7 @@
 //! OpenCode sessions on a dedicated managed process or a configured loopback server.
 mod events;
 use super::{
-    Turn, Update,
+    RunStop, Turn, Update,
     probe::ProviderReport,
     rpc::{Rpc, protocol},
 };
@@ -321,7 +321,7 @@ pub(super) async fn probe(
 pub(crate) async fn execute(
     instance: &ProviderInstance,
     turn: Turn,
-    mut stop: watch::Receiver<bool>,
+    mut stop: watch::Receiver<RunStop>,
     update: impl Fn(Update) -> Result<()>,
 ) -> Result<()> {
     let setup = async {
@@ -355,7 +355,7 @@ pub(crate) async fn execute(
         let (id, path) = server.session(&turn).await?;
         Ok((server, id, path))
     };
-    let (server, id, path) = tokio::select! {biased; _=stop.wait_for(|s|*s)=>return Err(Error::Closed), r=timeout(Duration::from_secs(20),setup)=>r.map_err(|_|protocol("OpenCode startup timed out"))??};
+    let (server, id, path) = tokio::select! {biased; _=stop.wait_for(|s| *s != RunStop::Running)=>return Err(Error::Closed), r=timeout(Duration::from_secs(20),setup)=>r.map_err(|_|protocol("OpenCode startup timed out"))??};
     update(Update::Bound(NativeThreadId(id.clone())))?;
     let mut outstanding = Outstanding::None;
     let run = async {
@@ -415,7 +415,7 @@ pub(crate) async fn execute(
     };
     let result = tokio::select! {
         biased;
-        _=stop.wait_for(|s|*s)=>Err(Error::Interrupted),
+        _=stop.wait_for(|s| *s != RunStop::Running)=>Err(Error::Interrupted),
         result=run=>result,
     };
     if result.is_ok() {
