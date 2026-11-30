@@ -1,5 +1,5 @@
 {
-  "name": "@huggler/sdk",
+  "name": "huggler",
   "version": "0.0.1-preview.0",
   "description": "Durable coding-agent conversations for Node.js and TypeScript",
   "license": "MIT",
@@ -16,8 +16,8 @@
     "test": "tsc && node scripts/test-consumer.mjs"
   },
   "optionalDependencies": {
-    "@huggler/sdk-darwin-arm64": "0.0.1-preview.0",
-    "@huggler/sdk-linux-x64-gnu": "0.0.1-preview.0"
+    "huggler-darwin-arm64": "0.0.1-preview.0",
+    "huggler-linux-x64-gnu": "0.0.1-preview.0"
   },
   "devDependencies": {
     "typescript": "5.9.3",

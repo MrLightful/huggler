@@ -48,9 +48,9 @@ with sqlite3.connect("custom.sqlite") as db:
     db.execute("UPDATE thread SET replay_floor=1 WHERE id='conversation'")`])
   run(process.execPath, ["consumer.mjs", "precision", repo])
   run(process.execPath, [...compiler, "--noEmit", "wire-contract.mts"])
-  rmSync(join(dir, "node_modules/@huggler", "sdk-" + target), { recursive: true })
-  run(process.execPath, ["-e", `require('node:assert/strict').throws(() => require('@huggler/sdk'), /Missing Huggler binary package/)`])
-  run(process.execPath, ["-e", `Object.defineProperty(process, 'arch', {value:'unsupported'}); require('node:assert/strict').throws(() => require('@huggler/sdk'), /Unsupported Huggler platform/)`])
+  rmSync(join(dir, "node_modules", "huggler-" + target), { recursive: true })
+  run(process.execPath, ["-e", `require('node:assert/strict').throws(() => require('huggler'), /Missing Huggler binary package/)`])
+  run(process.execPath, ["-e", `Object.defineProperty(process, 'arch', {value:'unsupported'}); require('node:assert/strict').throws(() => require('huggler'), /Unsupported Huggler platform/)`])
   console.log("Packed consumer passed on", process.platform, process.arch, process.version)
 } finally {
   rmSync(dir, { recursive: true, force: true })

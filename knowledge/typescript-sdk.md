@@ -1,6 +1,6 @@
 # TypeScript SDK packaging and qualification
 
-The `@huggler/sdk` preview embeds the Rust runtime in Node.js through a Node-API addon. See the documentation site for [installation and first run](../docs/content/docs/bindings/typescript/quickstart.mdx) and the [TypeScript API](../docs/content/docs/bindings/typescript/api.mdx).
+The `huggler` preview embeds the Rust runtime in Node.js through a Node-API addon. See the documentation site for [installation and first run](../docs/content/docs/bindings/typescript/quickstart.mdx) and the [TypeScript API](../docs/content/docs/bindings/typescript/api.mdx).
 
 ## Build and test from a checkout
 
@@ -19,14 +19,14 @@ For distributable packages, install the Rust license documentation and notice ge
 rustup component add rust-docs
 cargo install --locked cargo-about --version 0.9.1 --features cli
 npm run pack:local
-npm test -- packages/huggler-sdk-0.0.1-preview.0.tgz packages/huggler-sdk-darwin-arm64-0.0.1-preview.0.tgz
+npm test -- packages/huggler-0.0.1-preview.0.tgz packages/huggler-darwin-arm64-0.0.1-preview.0.tgz
 ```
 
 The pack command writes the SDK and host binary packages under `bindings/node/packages/`. Substitute the Linux tarball name on Linux. On macOS the build uses Rust's bundled LLVM linker. With Xcode 27, install an SDK compatible with that linker and point `SDKROOT` to it. The build script detects the Command Line Tools macOS 26 SDK when available.
 
 ## Registry release
 
-The preview is distributed as local tarballs. For a registry release, confirm access to the `@huggler` npm scope and set up trusted publishing. Publish the exact-version platform packages before the SDK, then repeat the consumer checks from a registry install before promoting the preview tag. [Package manifests](../bindings/node/npm) · [Consumer check](../bindings/node/scripts/test-consumer.mjs)
+Publish `huggler-darwin-arm64` and `huggler-linux-x64-gnu` at the exact versions required by the SDK before publishing `huggler`. Use the `preview` tag for preview releases and verify that a fresh registry install selects the native package for the host. Use an authenticated npm account for the first publish and configure trusted publishing for subsequent releases. [Package manifests](../bindings/node/npm) · [Consumer check](../bindings/node/scripts/test-consumer.mjs)
 
 ## Verified workflows
 

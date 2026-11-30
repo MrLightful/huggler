@@ -1,4 +1,4 @@
-import sdk = require("@huggler/sdk")
+import sdk = require("huggler")
 import assert = require("node:assert/strict")
 
 assert.equal(typeof sdk.Huggler.open, "function")

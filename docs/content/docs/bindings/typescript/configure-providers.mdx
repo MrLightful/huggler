@@ -8,7 +8,7 @@ Pass additional named installations in the `instances` array when opening the SD
 ## Register an installation
 
 ```ts
-import { providerInstanceId, type OpenOptions } from "@huggler/sdk"
+import { providerInstanceId, type OpenOptions } from "huggler"
 
 const work = providerInstanceId("work-codex")
 const options: OpenOptions = {
@@ -28,7 +28,7 @@ const options: OpenOptions = {
 Continue with the options above. The probe uses the registered project’s root as its working directory.
 
 ```ts
-import { Huggler, commandId, threadId } from "@huggler/sdk"
+import { Huggler, commandId, threadId } from "huggler"
 
 const host = await Huggler.open(options)
 try {

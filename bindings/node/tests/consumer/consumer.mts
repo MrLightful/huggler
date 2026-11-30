@@ -5,7 +5,7 @@ import { join, resolve } from "node:path"
 import { once } from "node:events"
 import { Worker } from "node:worker_threads"
 import { Huggler, HugglerError, commandId, threadId, eventCursor, runId, providerInstanceId,
-  type Run, type OpenOptions, type Subscription, type Change, type EventCursor, type HistoryCursor } from "@huggler/sdk"
+  type Run, type OpenOptions, type Subscription, type Change, type EventCursor, type HistoryCursor } from "huggler"
 
 const [, , phase, repo] = process.argv
 const recorded = providerInstanceId("recorded")
@@ -357,7 +357,7 @@ with sqlite3.connect("custom.sqlite") as db:
   } finally { await reader.close() }
 } else if (phase === "worker") {
   const worker = new Worker(`const { parentPort, workerData } = require('node:worker_threads')
-    require('@huggler/sdk').Huggler.open(workerData).then(async rt => {
+    require('huggler').Huggler.open(workerData).then(async rt => {
       const sub = await rt.subscribe('conversation')
       parentPort.postMessage('open')
       await sub.events.next()

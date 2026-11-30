@@ -7,18 +7,26 @@ Start in a TypeScript project with a Git working tree and a signed-in Codex CLI 
 
 ## Install the preview
 
-Install the preview from two local tarballs. Copy the SDK tarball and its matching native package into your project directory. To produce the files yourself, see [Build the tarballs](#build-the-tarballs).
+For a preview published to npm, run
+
+```sh
+npm install huggler@preview
+```
+
+npm installs the native package for your platform as an optional dependency.
+
+To install a local build, copy the SDK tarball and its matching native package into your project directory. See [Build the tarballs](#build-the-tarballs) to produce the files yourself.
 
 On Apple Silicon macOS, run
 
 ```sh
-npm install --ignore-scripts ./huggler-sdk-0.0.1-preview.0.tgz ./huggler-sdk-darwin-arm64-0.0.1-preview.0.tgz
+npm install --ignore-scripts ./huggler-0.0.1-preview.0.tgz ./huggler-darwin-arm64-0.0.1-preview.0.tgz
 ```
 
 On Linux x64 with glibc, run
 
 ```sh
-npm install --ignore-scripts ./huggler-sdk-0.0.1-preview.0.tgz ./huggler-sdk-linux-x64-gnu-0.0.1-preview.0.tgz
+npm install --ignore-scripts ./huggler-0.0.1-preview.0.tgz ./huggler-linux-x64-gnu-0.0.1-preview.0.tgz
 ```
 
 ## Run one turn
@@ -26,7 +34,7 @@ npm install --ignore-scripts ./huggler-sdk-0.0.1-preview.0.tgz ./huggler-sdk-lin
 Save this as `first-turn.mts` in the project root. Huggler stores the conversation under `~/.huggler-example` by default. Pass a directory to store it elsewhere.
 
 ```ts
-import { Huggler, commandId, threadId } from "@huggler/sdk"
+import { Huggler, commandId, threadId } from "huggler"
 
 const stateDir = process.argv[2]
 const options = { name: "Huggler Example", ...(stateDir ? { stateDir } : {}) }

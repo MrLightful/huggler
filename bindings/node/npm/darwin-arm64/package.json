@@ -1,5 +1,5 @@
 {
-  "name": "@huggler/sdk-darwin-arm64",
+  "name": "huggler-darwin-arm64",
   "version": "0.0.1-preview.0",
   "license": "MIT",
   "os": [

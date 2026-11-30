@@ -59,8 +59,8 @@ jobs:
           npm run pack:local
       - name: Verify packed installs across Node versions
         run: |
-          sdk=(packages/huggler-sdk-[0-9]*.tgz)
-          binary=(packages/huggler-sdk-"$(node platform.cjs)"-*.tgz)
+          sdk=(packages/huggler-[0-9]*.tgz)
+          binary=(packages/huggler-"$(node platform.cjs)"-*.tgz)
           for version in 22.14.0 22 24.0.0 24 26.0.0 26; do
             npm exec --yes --package="node@$version" -- node scripts/test-consumer.mjs "${sdk[0]}" "${binary[0]}"
           done
