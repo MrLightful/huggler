@@ -40,9 +40,12 @@ Missing checkout reservations are removed from Huggler's database.
 
 The host owns policy and scheduling. Keep automatic cleanup opt-in, and run the blocking cleanup
 call away from the UI thread—for example at startup, after a successful thread deletion, on a
-periodic retry, or after an explicit user request. Huggler does not yet remove worktrees belonging
-to settled or inactive threads because those threads would need durable commit preservation and
-worktree recreation before that can be safe.
+periodic retry, or after an explicit user request. The sweep also retries pending archive requests.
+
+Dispatch `Action::ArchiveConversation` to archive a conversation and reclaim an eligible managed checkout.
+Huggler keeps the exact commit in a Git ref and removes the checkout once all sharing conversations are archived.
+Sending a message or dispatching `Action::SetSettled { settled: false }` restores the checkout.
+Run archive and reopen on a blocking worker. Use `lease_checkout` around host-owned terminal processes.
 
 Huggler Desktop keeps automatic cleanup off by default. Its Storage settings provide a manual
 cleanup action and an opt-in automatic mode that checks at startup and hourly. The desktop does not

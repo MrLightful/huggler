@@ -8,10 +8,12 @@ use crate::{
 };
 use std::fs::OpenOptions;
 
+mod archive;
 mod build_cache;
+pub(super) use archive::{request_archive, restore_thread_checkout};
 
 #[derive(Clone)]
-struct OrphanedWorktree {
+struct ManagedCheckout {
     path: PathBuf,
     common_dir: String,
     base_commit: String,
@@ -23,7 +25,7 @@ struct WorktreeMutationGuard {
 }
 
 impl WorktreeMutationGuard {
-    fn acquire(worktree: &OrphanedWorktree) -> Result<Self> {
+    fn acquire(worktree: &ManagedCheckout) -> Result<Self> {
         let mut guard = Self { locks: Vec::new() };
         for name in ["index", "HEAD"] {
             let path = git(
@@ -77,7 +79,11 @@ fn directory_bytes(root: &Path) -> Option<u64> {
     Some(total)
 }
 
-fn inspect_orphaned_worktree(worktree: &OrphanedWorktree) -> OrphanedWorktreeEntry {
+fn inspect_orphaned_worktree(worktree: &ManagedCheckout) -> OrphanedWorktreeEntry {
+    inspect_checkout(worktree, &worktree.base_commit)
+}
+
+fn inspect_checkout(worktree: &ManagedCheckout, expected_commit: &str) -> OrphanedWorktreeEntry {
     let entry = |outcome, reason: &str| OrphanedWorktreeEntry {
         path: worktree.path.clone(),
         outcome,
@@ -150,7 +156,7 @@ fn inspect_orphaned_worktree(worktree: &OrphanedWorktree) -> OrphanedWorktreeEnt
             );
         }
     };
-    if head != worktree.base_commit {
+    if head != expected_commit {
         return entry(
             OrphanedWorktreeOutcome::Kept,
             "checkout has commits beyond its recorded base",
@@ -207,7 +213,7 @@ fn inspect_orphaned_worktree(worktree: &OrphanedWorktree) -> OrphanedWorktreeEnt
 }
 
 impl Database {
-    fn orphaned_worktrees(&self, terminals: &[PathBuf]) -> Result<Vec<OrphanedWorktree>> {
+    fn orphaned_worktrees(&self, terminals: &[PathBuf]) -> Result<Vec<ManagedCheckout>> {
         let mut worktrees = self.db.prepare(
             "SELECT w.path,w.common_dir,w.base_commit,NULL FROM worktree w
              WHERE NOT EXISTS(SELECT 1 FROM thread t WHERE t.worktree_path=w.path)
@@ -221,7 +227,7 @@ impl Database {
              ORDER BY 1",
         )?;
         let rows = worktrees.query_map([], |row| {
-            Ok(OrphanedWorktree {
+            Ok(ManagedCheckout {
                 path: PathBuf::from(row.get::<_, String>(0)?),
                 common_dir: row.get(1)?,
                 base_commit: row.get(2)?,
@@ -295,7 +301,7 @@ impl Database {
 
     fn remove_orphan(
         &mut self,
-        checkout: &OrphanedWorktree,
+        checkout: &ManagedCheckout,
         honor_launch: bool,
     ) -> Result<(bool, Option<u64>)> {
         let tx = self
@@ -343,6 +349,8 @@ impl Database {
                 &["worktree", "remove", "--", path],
             )?;
         }
+        tx.execute("DELETE FROM archived_checkout WHERE path=?", [path])?;
+        tx.execute("DELETE FROM archive_request WHERE path=?", [path])?;
         tx.execute(
             "DELETE FROM build_cache WHERE checkout=? AND external=0",
             [path],
@@ -457,7 +465,7 @@ impl Database {
             .optional()?
             .ok_or(Error::Forbidden)?;
         self.remove_orphan(
-            &OrphanedWorktree {
+            &ManagedCheckout {
                 path: root,
                 common_dir: repository,
                 base_commit: commit,
@@ -469,6 +477,11 @@ impl Database {
     }
     pub fn begin_setup(&self, project: &ProjectId) -> Result<PathBuf> {
         let path = self.project_root(project)?;
+        if self.archived_checkout(&path)? {
+            return Err(Error::Invalid(
+                "reopen the archived workspace before setup".into(),
+            ));
+        }
         let has_runs = self
             .db
             .prepare(

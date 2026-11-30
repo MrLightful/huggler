@@ -84,7 +84,7 @@ impl Database {
         Ok(())
     }
 
-    fn managed_cache_checkout(&self, path: &Path) -> Result<OrphanedWorktree> {
+    fn managed_cache_checkout(&self, path: &Path) -> Result<ManagedCheckout> {
         let checkout = self
             .db
             .query_row(
@@ -94,7 +94,7 @@ impl Database {
              JOIN project p ON p.id=a.project WHERE p.root=?1",
                 [path_text(path)?],
                 |row| {
-                    Ok(OrphanedWorktree {
+                    Ok(ManagedCheckout {
                         path: path.to_owned(),
                         common_dir: row.get(0)?,
                         base_commit: row.get(1)?,

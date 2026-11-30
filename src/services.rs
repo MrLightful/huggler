@@ -128,6 +128,7 @@ struct Active {
 pub(crate) struct Registry {
     hosts: HashMap<Kind, Box<dyn ServiceHost>>,
     resources: HashMap<ServiceHandleId, Active>,
+    checkout_leases: HashMap<uuid::Uuid, PathBuf>,
 }
 impl Registry {
     pub(crate) fn terminal_checkouts(&self) -> Vec<PathBuf> {
@@ -135,6 +136,7 @@ impl Registry {
             .values()
             .filter(|resource| resource.kind == Kind::Terminal)
             .map(|resource| resource.checkout.clone())
+            .chain(self.checkout_leases.values().cloned())
             .collect()
     }
 
@@ -144,6 +146,7 @@ impl Registry {
     pub(crate) fn clear(&mut self) {
         self.resources.clear();
         self.hosts.clear();
+        self.checkout_leases.clear();
     }
     fn host(&mut self, kind: Kind) -> Result<&mut Box<dyn ServiceHost>> {
         self.hosts
@@ -157,7 +160,45 @@ impl Registry {
             .ok_or(Error::Forbidden)
     }
 }
+/// Guard a checkout while a host-owned process uses it. Drop after the process exits.
+pub struct CheckoutLease {
+    shared: std::sync::Weak<crate::runtime::Shared>,
+    id: uuid::Uuid,
+}
+
+impl Drop for CheckoutLease {
+    fn drop(&mut self) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared
+                .services
+                .lock()
+                .unwrap()
+                .checkout_leases
+                .remove(&self.id);
+        }
+    }
+}
+
 impl Huggler {
+    /// Register checkout use before starting a host-owned process.
+    pub fn lease_checkout(&self, path: &Path) -> Result<CheckoutLease> {
+        let mut registry = self.shared.services.lock().unwrap();
+        let path = self.shared.access(|db| {
+            if db.archived_checkout(path)? {
+                return Err(Error::Invalid(
+                    "reopen the conversation to restore its workspace".into(),
+                ));
+            }
+            Ok(path.canonicalize()?)
+        })?;
+        let id = uuid::Uuid::new_v4();
+        registry.checkout_leases.insert(id, path);
+        Ok(CheckoutLease {
+            shared: std::sync::Arc::downgrade(&self.shared),
+            id,
+        })
+    }
+
     /// Installing or removing a host closes all resources opened on its previous instance.
     pub fn set_service_host(&self, kind: Kind, host: Option<Box<dyn ServiceHost>>) -> Result<()> {
         let mut registry = self.shared.services.lock().unwrap();
@@ -180,8 +221,16 @@ impl Huggler {
     }
     pub fn open_service(&self, thread: &ThreadId, request: Open) -> Result<ServiceHandleId> {
         let mut registry = self.shared.services.lock().unwrap();
-        let checkout = self.shared.access(|db| db.service_checkout(thread))?;
         let kind = request.kind();
+        let checkout = self.shared.access(|db| {
+            let checkout = db.service_checkout(thread)?;
+            if kind == Kind::Terminal && db.archived_checkout(&checkout)? {
+                return Err(Error::Invalid(
+                    "reopen the conversation to restore its workspace".into(),
+                ));
+            }
+            Ok(checkout)
+        })?;
         let resource = registry.host(kind)?.open(thread, &checkout, request)?;
         let id = ServiceHandleId(uuid::Uuid::new_v4().to_string());
         registry.resources.insert(

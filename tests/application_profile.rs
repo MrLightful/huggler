@@ -1559,3 +1559,135 @@ async fn worktree_sweep_handles_allocations_and_evicts_only_registered_idle_cach
     assert!(rt.read(&idle_thread).is_ok());
     rt.close().await
 }
+
+#[cfg(feature = "application")]
+#[tokio::test]
+async fn archiving_a_shared_workspace_keeps_history_and_reopens_at_its_saved_tip() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("repo");
+    checkout(&root);
+    std::fs::write(root.join(".gitignore"), ".env\n")?;
+    run_git(&root, &["add", ".gitignore"])?;
+    run_git(
+        &root,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "Fixture",
+        ],
+    )?;
+    let opts = options(&dir.path().join("state"));
+    let rt = Huggler::open(opts.clone()).await?;
+    let source = rt.open_project(&root)?;
+    let project = rt.allocate_workspace_on_branch(
+        &source.id,
+        "HEAD",
+        workspace::WorktreeBranch::Exact("task"),
+    )?;
+    let one = launch(&rt, &project, "one", Provider::Codex);
+    let two = launch(&rt, &project, "two", Provider::Codex);
+    let settle = |rt: &Huggler, id: &ThreadId, key: &str, settled| {
+        rt.dispatch(Command {
+            id: CommandId(key.into()),
+            thread_id: id.clone(),
+            action: if settled {
+                Action::ArchiveConversation { merged_tip: None }
+            } else {
+                Action::SetSettled { settled: false }
+            },
+        })
+    };
+    run_git(
+        &project.root,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "Task tip",
+        ],
+    )?;
+    let tip = run_git(&project.root, &["rev-parse", "HEAD"])?;
+    settle(&rt, &one, "archive-one", true)?;
+    assert!(project.root.is_dir());
+    settle(&rt, &two, "archive-two-unpublished", true)?;
+    assert!(project.root.is_dir());
+    run_git(&root, &["update-ref", "refs/remotes/origin/task", &tip])?;
+    std::fs::write(project.root.join(".env"), "local-only")?;
+    settle(&rt, &two, "archive-two-dirty", true)?;
+    assert_eq!(
+        std::fs::read_to_string(project.root.join(".env"))?,
+        "local-only"
+    );
+    std::fs::remove_file(project.root.join(".env"))?;
+    let path = project.root.to_str().unwrap();
+    let lease = rt.lease_checkout(&project.root)?;
+    settle(&rt, &two, "archive-two-clean", true)?;
+    assert!(project.root.is_dir());
+    drop(lease);
+
+    run_git(&root, &["worktree", "lock", path])?;
+    rt.cleanup_orphaned_worktrees()?;
+    assert!(project.root.is_dir());
+    assert!(rt.thread_checkout_is_archived(&one)?);
+    run_git(&root, &["worktree", "unlock", path])?;
+    rt.cleanup_orphaned_worktrees()?;
+    assert!(!project.root.exists());
+    assert!(rt.read(&one)?.settled);
+    assert!(rt.read(&two)?.settled);
+    rt.close().await?;
+
+    let rt = Huggler::open(opts).await?;
+    std::fs::create_dir(&project.root)?;
+    assert!(settle(&rt, &one, "reopen", false).is_err());
+    assert!(rt.read(&one)?.settled);
+    std::fs::remove_dir(&project.root)?;
+    run_git(&root, &["worktree", "add", "--detach", path, &tip])?;
+    std::fs::remove_dir_all(&project.root)?;
+    settle(&rt, &one, "reopen", false)?;
+    assert_eq!(run_git(&project.root, &["rev-parse", "HEAD"])?, tip);
+    assert_eq!(
+        run_git(&project.root, &["branch", "--show-current"])?,
+        "task"
+    );
+    assert!(!rt.read(&one)?.settled);
+    assert!(rt.read(&two)?.settled);
+    assert_eq!(rt.thread_checkout(&one)?, rt.thread_checkout(&two)?);
+    let archive_merged = |key: &str, merged_tip: String| {
+        rt.dispatch(Command {
+            id: CommandId(key.into()),
+            thread_id: one.clone(),
+            action: Action::ArchiveConversation {
+                merged_tip: Some(merged_tip),
+            },
+        })
+    };
+    run_git(&root, &["update-ref", "-d", "refs/remotes/origin/task"])?;
+    assert!(matches!(
+        archive_merged("archive-stale-pr", "0".repeat(tip.len())),
+        Err(Error::Busy)
+    ));
+    assert!(!rt.read(&one)?.settled);
+    assert!(project.root.is_dir());
+    archive_merged("archive-matching-pr", tip.clone())?;
+    assert!(!project.root.exists());
+    rt.send(
+        CommandId("send-after-archive".into()),
+        one.clone(),
+        "Continue the task".into(),
+    )?;
+    assert_eq!(run_git(&project.root, &["rev-parse", "HEAD"])?, tip);
+    assert!(!rt.read(&one)?.settled);
+    rt.close().await
+}

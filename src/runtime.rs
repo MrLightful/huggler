@@ -596,8 +596,24 @@ impl Huggler {
     /// Commit a host command. Reusing the same command
     /// identity and payload returns the original receipt, including after reopen.
     pub fn dispatch(&self, command: Command) -> Result<Receipt> {
+        #[cfg(feature = "application")]
+        let services = matches!(command.action, Action::ArchiveConversation { .. })
+            .then(|| self.shared.services.lock().unwrap());
         self.shared.schedule(|db| {
             let (receipt, work) = db.dispatch(&command)?;
+            #[cfg(feature = "application")]
+            if let Some(services) = &services
+                && let Err(error) =
+                    db.archive_thread_checkout(&command.thread_id, &services.terminal_checkouts())
+            {
+                // Settlement is already committed. The checkout stays available for review
+                // or can be restored from its journal if Git removed it before failing.
+                eprintln!(
+                    "Could not archive checkout for {}: {error}",
+                    command.thread_id
+                );
+            }
+
             self.shared.stop_runs(work.stop);
             if let Some((run, text)) = work.steer {
                 let sent = self

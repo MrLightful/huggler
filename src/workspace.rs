@@ -184,6 +184,7 @@ impl Huggler {
         let terminals = services.terminal_checkouts();
         self.shared.access(|db| {
             let caches = db.cleanup_build_caches(&terminals)?;
+            db.retry_archives(&terminals)?;
             let mut report = db.cleanup_orphaned_worktrees(&terminals)?;
             report.build_caches = caches;
             Ok(report)
@@ -213,6 +214,12 @@ impl Huggler {
     pub fn unregister_build_cache(&self, path: &Path) -> Result<()> {
         self.shared.access(|db| db.unregister_build_cache(path))
     }
+    /// Whether the thread must restore its managed checkout before using the filesystem.
+    pub fn thread_checkout_is_archived(&self, thread: &ThreadId) -> Result<bool> {
+        self.shared
+            .access(|db| db.archived_checkout(&db.service_checkout(thread)?))
+    }
+
     pub fn workspace_setup_status(&self, project: &ProjectId) -> Result<Option<SetupStatus>> {
         self.shared.access(|db| db.setup_status(project))
     }

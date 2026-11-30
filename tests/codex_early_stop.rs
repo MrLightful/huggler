@@ -127,6 +127,8 @@ async fn check_stop_and_resume(scenario: &str) -> Result<()> {
                      DROP TRIGGER move_to_allocated_workspace;
                      ALTER TABLE allocated_workspace DROP COLUMN launch_until;
                      DROP TABLE build_cache;
+                     DROP TABLE archived_checkout;
+                     DROP TABLE archive_request;
                      DROP TABLE build_cache_policy;
                      PRAGMA user_version=44;",
                 )?;
