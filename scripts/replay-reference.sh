@@ -1,8 +1,8 @@
 #!/bin/sh
-# Reproduce Stage 1 in a new directory, leaving the supplied T3 Code checkout alone.
+# Reproduce Stage 1 in a new directory, leaving the supplied upstream checkout alone.
 set -eu
 if [ "$#" -ne 2 ]; then
-  echo "Usage: $0 PATH_TO_T3CODE NEW_OUTPUT_DIRECTORY" >&2
+  echo "Usage: $0 PATH_TO_UPSTREAM NEW_OUTPUT_DIRECTORY" >&2
   exit 2
 fi
 
@@ -18,10 +18,15 @@ git clone --quiet --no-checkout "$upstream" "$output/source"
 git -C "$output/source" checkout --quiet --detach "$revision"
 cd "$output/source"
 suite=src/orchestration-v2/testkit
-cmp "$fixture/codex_transcript.ndjson" "apps/server/$suite/fixtures/provider_thread_resume/codex_transcript.ndjson"
+recording="apps/server/$suite/fixtures/provider_thread_resume/codex_transcript.ndjson"
+if [ "$(git hash-object "$recording")" != 46da729181c5879a1fd90a58fc541711701dad41 ]; then
+  echo "Upstream replay recording differs from the pinned capture" >&2
+  exit 1
+fi
+workspace_package=$(node -p 'require("./package.json").name')
 npm install --prefix "$output/tools" --no-audit --no-fund node@26.13.1 pnpm@12.14.0
 export PATH="$output/tools/node_modules/.bin:$PATH"
-pnpm --filter @t3tools/monorepo --filter 't3...' install --frozen-lockfile
+pnpm --filter "$workspace_package" --filter 't3...' install --frozen-lockfile
 
 cd apps/server
 run_tests() {
