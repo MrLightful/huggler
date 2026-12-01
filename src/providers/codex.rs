@@ -388,6 +388,20 @@ impl Client {
             "tools.update_plan.enabled":true, "mcp_optional_startup_grace_ms":10000,
             "features.concurrent_reasoning_summaries":true
         }});
+        if let Some(instructions) = turn
+            .output
+            .text
+            .developer_instructions()
+            .filter(|instructions| !instructions.trim().is_empty())
+        {
+            let configured = config["config"]["developer_instructions"].as_str();
+            session["developerInstructions"] = json!(match configured {
+                Some(configured) if !configured.trim().is_empty() => {
+                    format!("{configured}\n\n{instructions}")
+                }
+                _ => instructions.to_owned(),
+            });
+        }
         if let Some(tools) = &turn.agent_tools {
             session["config"][format!("mcp_servers.{}", turn.output.name)] = json!({
                 "url": tools.url, "bearer_token_env_var": "HUGGLER_MCP_TOKEN",
