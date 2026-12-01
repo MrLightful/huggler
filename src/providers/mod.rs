@@ -70,6 +70,13 @@ pub(crate) struct Turn {
 }
 
 impl Turn {
+    fn developer_instructions(&self) -> Option<&str> {
+        self.output
+            .text
+            .developer_instructions()
+            .filter(|instructions| !instructions.trim().is_empty())
+    }
+
     /// Commit consumption just before the first write that could deliver the prompt.
     pub fn submitting_prompt(&self, update: &impl Fn(Update) -> Result<()>) -> Result<()> {
         if self.has_app_context {

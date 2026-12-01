@@ -388,12 +388,7 @@ impl Client {
             "tools.update_plan.enabled":true, "mcp_optional_startup_grace_ms":10000,
             "features.concurrent_reasoning_summaries":true
         }});
-        if let Some(instructions) = turn
-            .output
-            .text
-            .developer_instructions()
-            .filter(|instructions| !instructions.trim().is_empty())
-        {
+        if let Some(instructions) = turn.developer_instructions() {
             let configured = config["config"]["developer_instructions"].as_str();
             session["developerInstructions"] = json!(match configured {
                 Some(configured) if !configured.trim().is_empty() => {

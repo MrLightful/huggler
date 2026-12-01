@@ -71,6 +71,40 @@ async fn host_developer_instructions_append_on_start_and_resume() -> Result<()> 
             "Use clear language.\n\nUse metric units."
         );
     }
+    let project = rt.open_project(&repo)?;
+    for (name, standard) in [("claude-legacy", false), ("claude-standard", true)] {
+        if standard {
+            fs::write(repo.join("acp-system-prompt"), "")?;
+        }
+        let thread = launch(&rt, &project, name, Provider::ClaudeAgent);
+        for (id, method) in [("first", "session/new"), ("second", "session/load")] {
+            let run = rt
+                .send(
+                    CommandId(format!("{name}-{id}")),
+                    thread.clone(),
+                    "Hello".into(),
+                )?
+                .run_id
+                .unwrap();
+            completed(&rt, &thread, &run).await;
+            let request = frames(&repo, method).pop().unwrap();
+            if standard {
+                assert_eq!(request["systemPrompt"]["mode"], "append");
+                assert_eq!(
+                    request["systemPrompt"]["content"][0]["text"],
+                    "Use metric units."
+                );
+                assert!(request["_meta"]["systemPrompt"].is_null());
+            } else {
+                assert_eq!(
+                    request["_meta"]["systemPrompt"]["append"],
+                    "Use metric units."
+                );
+                assert!(request["systemPrompt"].is_null());
+            }
+        }
+    }
+    rt.close().await?;
     Ok(())
 }
 

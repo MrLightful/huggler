@@ -132,6 +132,8 @@ for line in sys.stdin:
         ]}
     elif method == "initialize" and acp:
         result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
+        if Path("acp-system-prompt").exists():
+            result["agentCapabilities"]["sessionCapabilities"] = {"systemPrompt": {}}
         if Path("acp-vision").exists():
             result["agentCapabilities"]["promptCapabilities"] = {"image": True}
     elif method == "mcpServerStatus/list" and not acp:

@@ -113,6 +113,9 @@ pub(crate) async fn execute(
                 "toolFailed": turn.output.text.label(&format!("{} tool failed", turn.output.title)),
             }).to_string());
     }
+    if let Some(instructions) = turn.developer_instructions() {
+        cmd.arg("--append-system-prompt").arg(instructions);
+    }
     if let Some(saved) = &turn.resume {
         let (file, _): (String, String) = serde_json::from_str(&saved.0)?;
         cmd.arg("--session").arg(file);

@@ -758,10 +758,21 @@ async fn optional_capabilities_are_checked_per_instance() {
     rt.close().await.unwrap();
 }
 
+#[derive(Debug)]
+struct HostInstructions;
+
+impl AgentText for HostInstructions {
+    fn developer_instructions(&self) -> Option<&str> {
+        Some("Use metric units.")
+    }
+}
+
 #[tokio::test]
 async fn private_pi_instances_validate_both_native_identifiers_and_home() {
     let (dir, root) = checkout();
+    fs::write(root.join("host-instructions"), "Use metric units.").unwrap();
     let mut opts = HugglerOptions::new(dir.path().join("state"));
+    opts.output.text = std::sync::Arc::new(HostInstructions);
     opts.agent_tools = true;
     for id in ["first", "second"] {
         let mut pi = ProviderInstance::new(id, Provider::Pi, "python3");
@@ -1006,7 +1017,9 @@ async fn opencode_both_generations_in_managed_and_external_modes() {
         for managed in [true, false] {
             let (dir, root) = checkout();
             let flavor = if v2 { "open2" } else { "open1" };
+            fs::write(root.join("host-instructions"), "Use metric units.").unwrap();
             let mut opts = HugglerOptions::new(dir.path().join("state"));
+            opts.output.text = std::sync::Arc::new(HostInstructions);
             opts.agent_tools = true;
             let mut instance = peer(dir.path(), flavor, Provider::OpenCode);
             let _external = (!managed).then(|| external(&mut instance, &root, false));
