@@ -257,6 +257,26 @@ impl Server {
             )
             .await?;
         }
+        if self.v2
+            && let Some(instructions) = turn.developer_instructions()
+        {
+            let endpoint =
+                format!("/api/experimental/session/{id}/instructions/entries/huggler-host");
+            let response = self
+                .request(
+                    Method::PUT,
+                    &endpoint,
+                    Some(&json!({"value": instructions})),
+                )
+                .await?;
+            // Releases without the instruction-entry API can still run the prompt.
+            if !matches!(
+                response.status(),
+                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+            ) {
+                Self::check_status(&endpoint, response)?;
+            }
+        }
         Ok((id.into(), path))
     }
 }
@@ -377,6 +397,9 @@ pub(crate) async fn execute(
             }
         }
         let mut body = json!({"parts":parts});
+        if let Some(instructions) = turn.developer_instructions() {
+            body["system"] = json!(instructions);
+        }
         if let Some((p, m)) = turn.model.as_deref().and_then(|s| s.split_once('/')) {
             body["model"] = json!({"providerID":p,"modelID":m});
         }

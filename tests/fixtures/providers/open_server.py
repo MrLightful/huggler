@@ -77,6 +77,10 @@ class Peer(BaseHTTPRequestHandler):
             return self.reply(rows[0]["data"])
         if route == session_path and method == "GET":
             return self.reply(rows[0]["data"])
+        if v2 and route == session_path.replace("/api/session/", "/api/experimental/session/") + "/instructions/entries/huggler-host":
+            assert method == "PUT" and body == {"value": Path("host-instructions").read_text()}
+            self.server.host_instructions = body["value"]
+            return self.reply(None, 204)
         if route == session_path + "/model" and v2:
             assert body["model"] == model
             return self.reply({})
@@ -125,6 +129,10 @@ class Peer(BaseHTTPRequestHandler):
         if route == session_path + ("/prompt" if v2 else "/message"):
             assert self.server.registered == managed
             prompt = body["text"] if v2 else body["parts"][0]["text"]
+            instructions = Path("host-instructions")
+            if instructions.exists():
+                sent = self.server.host_instructions if v2 else body["system"]
+                assert sent == instructions.read_text()
             self.server.stopped.clear()
             if prompt.startswith("Attachment fixture"):
                 assert "Attachment PDF fixture" in prompt and "diagram.png" in prompt

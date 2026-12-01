@@ -66,6 +66,14 @@ impl AgentOutput {
 /// Override individual methods to change the text the crate generates. These synchronous
 /// callbacks can run inside a storage transaction. Keep them fast and free of runtime calls.
 pub trait AgentText: Send + Sync + Debug {
+    /// Additional host instructions sent through the provider's native instruction channel.
+    /// Supported by Codex, Pi, Claude Agent, ACP agents advertising system prompts, and
+    /// OpenCode (v2 requires the instruction-entry API). Providers may retain instructions
+    /// in a saved session even when a subsequent host supplies none.
+    fn developer_instructions(&self) -> Option<&str> {
+        None
+    }
+
     fn history(&self, host_title: &str, history_json: &str, message: &str) -> String {
         format!("Conversation history from {host_title} (JSON)\n{history_json}\n\n{message}")
     }

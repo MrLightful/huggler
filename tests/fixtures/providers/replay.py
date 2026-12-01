@@ -146,6 +146,9 @@ def pi():
         msg = json.loads(raw)
         method = msg["type"]
         if method == "prompt":
+            path = Path("host-instructions")
+            if path.exists():
+                assert sys.argv[sys.argv.index("--append-system-prompt") + 1] == path.read_text()
             if msg["message"] == "hold":
                 Path("holding").touch()
                 input()

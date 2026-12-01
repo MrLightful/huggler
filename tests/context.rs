@@ -35,6 +35,80 @@ fn frames(repo: &Path, method: &str) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn host_developer_instructions_append_on_start_and_resume() -> Result<()> {
+    #[derive(Debug)]
+    struct HostText;
+    impl AgentText for HostText {
+        fn developer_instructions(&self) -> Option<&str> {
+            Some("Use metric units.")
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let repo = dir.path().join("repo");
+    checkout(&repo);
+    fs::write(
+        repo.join("codex-fixture-config.json"),
+        r#"{"developer_instructions":"Use clear language."}"#,
+    )?;
+    let mut opts = options(&dir.path().join("state"));
+    opts.output.text = std::sync::Arc::new(HostText);
+    let rt = Huggler::open(opts).await?;
+    let thread = launch(
+        &rt,
+        &rt.open_project(&repo)?,
+        "instructions",
+        Provider::Codex,
+    );
+    for (id, method) in [("first", "thread/start"), ("second", "thread/resume")] {
+        let run = rt
+            .send(CommandId(id.into()), thread.clone(), "Hello".into())?
+            .run_id
+            .unwrap();
+        completed(&rt, &thread, &run).await;
+        assert_eq!(
+            frames(&repo, method)[0]["developerInstructions"],
+            "Use clear language.\n\nUse metric units."
+        );
+    }
+    let project = rt.open_project(&repo)?;
+    for (name, standard) in [("claude-legacy", false), ("claude-standard", true)] {
+        if standard {
+            fs::write(repo.join("acp-system-prompt"), "")?;
+        }
+        let thread = launch(&rt, &project, name, Provider::ClaudeAgent);
+        for (id, method) in [("first", "session/new"), ("second", "session/load")] {
+            let run = rt
+                .send(
+                    CommandId(format!("{name}-{id}")),
+                    thread.clone(),
+                    "Hello".into(),
+                )?
+                .run_id
+                .unwrap();
+            completed(&rt, &thread, &run).await;
+            let request = frames(&repo, method).pop().unwrap();
+            if standard {
+                assert_eq!(request["systemPrompt"]["mode"], "append");
+                assert_eq!(
+                    request["systemPrompt"]["content"][0]["text"],
+                    "Use metric units."
+                );
+                assert!(request["_meta"]["systemPrompt"].is_null());
+            } else {
+                assert_eq!(
+                    request["_meta"]["systemPrompt"]["append"],
+                    "Use metric units."
+                );
+                assert!(request["systemPrompt"].is_null());
+            }
+        }
+    }
+    rt.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn forks_and_merge_use_selected_boundary_and_instance() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let repo = dir.path().join("repo");

@@ -138,6 +138,19 @@ impl Session<'_> {
             );
         }
         let mut params = json!({"cwd":turn.cwd,"mcpServers":servers});
+        if let Some(instructions) = turn.developer_instructions() {
+            if init
+                .pointer("/agentCapabilities/sessionCapabilities/systemPrompt")
+                .is_some_and(Value::is_object)
+            {
+                params["systemPrompt"] = json!({
+                    "mode": "append",
+                    "content": [{"type": "text", "text": instructions}],
+                });
+            } else if turn.provider == Provider::ClaudeAgent {
+                params["_meta"]["systemPrompt"] = json!({"append": instructions});
+            }
+        }
         let (session, info) = if let Some(native) = &turn.resume {
             if init["agentCapabilities"]["loadSession"] != true {
                 return Err(protocol("adapter cannot load the saved session"));
