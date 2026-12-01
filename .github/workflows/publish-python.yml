@@ -1,0 +1,47 @@
+# Configure Trusted Publishing in the huggler PyPI project's publishing settings.
+# GitHub owner: MrLightful
+# Repository: huggler
+# Workflow filename: publish-python.yml
+# GitHub environment: pypi
+# Bump the version in bindings/python/pyproject.toml before each new release.
+
+name: Release Python SDK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-python
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'MrLightful/huggler' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/python-bindings.yml
+
+  publish:
+    name: Publish tested wheels to PyPI
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: pypi
+      url: https://pypi.org/project/huggler/
+    permissions:
+      id-token: write
+    steps:
+      - name: Download the tested Apple Silicon wheel
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: huggler-python-macos-15
+          path: dist
+      - name: Download the tested Linux x86-64 wheel
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: huggler-python-ubuntu-24.04
+          path: dist
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
