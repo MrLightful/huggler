@@ -1,6 +1,6 @@
 # Stage 1 reference · Resume one Codex conversation after restart
 
-T3 Code at `338352dee2f43079482e054e8229a2ba055641d9` accepted two prompts on one application thread. Between prompts the test closed the orchestrator and opened a second runtime on the same SQLite file. Codex resumed the original native thread, completed a new turn and repeated its first answer in the second reply. The packaged Huggler consumer uses this scenario. [Pinned recovery test][recovery] · [Rust consumer assertions](../../../tests/support/resume.rs)
+T3 Code at `338352dee2f43079482e054e8229a2ba055641d9` accepted two prompts on one application thread. Between prompts the test closed the orchestrator and opened a second runtime on the same SQLite file. Codex resumed the original native thread, completed a new turn and repeated its first answer in the second reply. The packaged Huggler consumer uses this scenario. [Pinned recovery test][recovery] · [Rust consumer assertions](../../support/resume.rs)
 
 ## Reproduce the result
 
@@ -32,7 +32,7 @@ The checked-in transcript records `codex.app-server` **0.156.1** and model `gpt-
 
 ## What the four suites exercised
 
-On 2026-11-20, **35 tests passed in four unmodified test files**, with zero skipped, on Darwin arm64 using Vitest 5.0.5. The end-to-end runner repeated all 35 tests in a fresh clone and matched the trace and cursor files from two earlier independent captures. These results qualify the listed upstream scenarios at this revision. The capability inventory provides source evidence for the remaining variants. [Inventory](../../parity-inventory.md)
+On 2026-11-20, **35 tests passed in four unmodified test files**, with zero skipped, on Darwin arm64 using Vitest 5.0.5. The end-to-end runner repeated all 35 tests in a fresh clone and matched the trace and cursor files from two earlier independent captures. These results qualify the listed upstream scenarios at this revision.
 
 | Inventory area | Entry point and caller | Observed scope |
 | --- | --- | --- |

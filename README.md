@@ -46,8 +46,9 @@ Huggler integrates with Codex, Claude Agent, Cursor, Grok, FX, Kiro, Antigravity
 ## Documentation
 
 - [User documentation](docs/content/docs/index.mdx): runtime concepts and guides for building a host.
-- [Engineering documentation](knowledge/README.md): architecture boundaries, verification, bindings, and upstream review.
 
 ## License
 
 [MIT](LICENSE).
+
+Huggler was developed using [T3 Code](https://github.com/pingdotgg/t3code) as a reference.
