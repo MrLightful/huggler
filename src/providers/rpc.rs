@@ -20,6 +20,19 @@ pub(super) fn protocol(message: impl Into<String>) -> Error {
     Error::Provider(message.into())
 }
 
+fn response_result(frame: Value, method: &str) -> Result<Value> {
+    if let Some(error) = frame.get("error") {
+        return Err(protocol(format!(
+            "{method}: {}",
+            error["message"].as_str().unwrap_or("request failed")
+        )));
+    }
+    frame
+        .get("result")
+        .cloned()
+        .ok_or_else(|| protocol(format!("missing result for {method}")))
+}
+
 impl Rpc {
     pub fn spawn(instance: &ProviderInstance, args: &[&str], turn: &Turn) -> Result<Self> {
         let mut command = instance.command();
@@ -96,16 +109,20 @@ impl Rpc {
 
     pub async fn request(&mut self, id: u64, method: &str, params: Value) -> Result<Value> {
         let frame = self.request_frame(id, method, params).await?;
-        if let Some(error) = frame.get("error") {
-            return Err(protocol(format!(
-                "{method}: {}",
-                error["message"].as_str().unwrap_or("request failed")
-            )));
+        response_result(frame, method)
+    }
+
+    pub async fn request_optional(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: Value,
+    ) -> Result<Option<Value>> {
+        let frame = self.request_frame(id, method, params).await?;
+        if frame["error"]["code"] == -32601 {
+            return Ok(None);
         }
-        frame
-            .get("result")
-            .cloned()
-            .ok_or_else(|| protocol(format!("missing result for {method}")))
+        response_result(frame, method).map(Some)
     }
 
     pub async fn write(&mut self, frame: Value) -> Result<()> {

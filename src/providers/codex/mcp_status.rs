@@ -72,8 +72,8 @@ pub(crate) async fn list(
     let mut seen = HashSet::new();
     let mut servers = Vec::new();
     for id in 3.. {
-        let mut frame = rpc
-            .request_frame(
+        let result = rpc
+            .request_optional(
                 id,
                 "mcpServerStatus/list",
                 json!({
@@ -81,17 +81,11 @@ pub(crate) async fn list(
                 }),
             )
             .await?;
-        if frame["error"]["code"] == -32601 {
+        let Some(result) = result else {
             rpc.finish(Ok(())).await?;
             return Ok(None);
-        }
-        if let Some(error) = frame.get("error") {
-            return Err(protocol(format!(
-                "mcpServerStatus/list: {}",
-                error["message"].as_str().unwrap_or("request failed")
-            )));
-        }
-        let page: StatusPage = serde_json::from_value(frame["result"].take())?;
+        };
+        let page: StatusPage = serde_json::from_value(result)?;
         servers.extend(page.data.into_iter().map(McpServerStatus::from));
         let Some(next) = page.next_cursor else { break };
         if !seen.insert(next.clone()) {

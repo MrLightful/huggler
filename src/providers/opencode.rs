@@ -1,5 +1,6 @@
 //! OpenCode sessions on a dedicated managed process or a configured loopback server.
 mod events;
+pub(super) mod usage_limits;
 use super::{
     RunStop, Turn, Update,
     probe::ProviderReport,
@@ -129,7 +130,9 @@ impl Server {
         if path == "/api/event" {
             request = request.header("Accept", "text/event-stream");
         }
-        if path == "/api/model" || path.starts_with("/api/experimental/mcp/") {
+        if matches!(path, "/api/model" | usage_limits::PATH)
+            || path.starts_with("/api/experimental/mcp/")
+        {
             request = request.query(&[("location[directory]", &self.directory)]);
         }
         if let Some(value) = body {
