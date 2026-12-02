@@ -208,6 +208,9 @@ pub fn error(e: Error) -> napi::Error {
             e.to_string(),
             json!({"command": command, "originalThread": original_thread, "requestedThread": requested_thread}),
         ),
+        RenameConflict(_) => plain("The conversation could not be renamed because of a conflict"),
+        RepositoryRateLimited => plain("The repository service rate limited the request"),
+        RepositoryHeadChanged(_) => plain("The pull request head changed"),
         SchemaVersion(version) => (e.to_string(), json!(version.to_string())),
         UsageLimit { reset_at, .. } => (
             "Provider usage limit exceeded".into(),
