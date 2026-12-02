@@ -17,6 +17,7 @@ async fn main() -> huggler::Result<()> {
         [command] if command == "socket-path" => {
             println!("{}", serde_json::to_string(&socket)?);
         }
+        [command] if command == "request" => machine::relay_request(&socket).await?,
         [command] if command == "serve" => {
             use tokio::signal::unix::{SignalKind, signal};
             let mut terminate = signal(SignalKind::terminate())?;
@@ -36,7 +37,11 @@ async fn main() -> huggler::Result<()> {
             let closed = runtime.close().await;
             result.and(closed)?;
         }
-        _ => return Err(Error::Invalid("usage: hugglerd <serve|socket-path>".into())),
+        _ => {
+            return Err(Error::Invalid(
+                "usage: hugglerd <serve|socket-path|request>".into(),
+            ));
+        }
     }
     Ok(())
 }

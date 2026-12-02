@@ -1,4 +1,4 @@
-//! Owner-only desktop operations over an SSH-forwarded Unix socket.
+//! Owner-only operations on a remote Huggler runtime.
 use crate::*;
 use axum::{Json, Router, extract::State, routing::post};
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,86 @@ use std::{
     time::Duration,
 };
 
+pub mod railway;
 pub mod ssh;
+
+const BODY_LIMIT: usize = 2 * 1024 * 1024;
+const BODY_LIMIT_MESSAGE: &str = "The request exceeds the machine's upload limit.";
+
+/// Connection settings that a host can serialize alongside its own machine metadata.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
+pub enum Target {
+    Ssh {
+        host: String,
+        port: Option<u16>,
+        config: Option<PathBuf>,
+    },
+    RailwayCloudAgent(railway::Target),
+}
+
+/// A connection to an identified Huggler environment. Keep this handle alive
+/// while using the client so a forwarded socket stays open.
+#[non_exhaustive]
+pub enum Connection {
+    Ssh(Box<ssh::Connection>),
+    RailwayCloudAgent {
+        client: Client,
+        environment: EnvironmentId,
+    },
+}
+
+impl Connection {
+    /// Connect to a configured target, optionally requiring a previously identified environment.
+    pub async fn open(target: &Target, expected: Option<&EnvironmentId>) -> Result<Self> {
+        match target {
+            Target::Ssh { host, port, config } => {
+                let target = ssh::Target {
+                    host: host.clone(),
+                    port: *port,
+                };
+                ssh::Connection::open_with_config(&target, expected, config.as_deref())
+                    .await
+                    .map(Box::new)
+                    .map(Self::Ssh)
+            }
+            Target::RailwayCloudAgent(target) => {
+                let client = Client {
+                    transport: Transport::Railway(target.clone()),
+                    environment: None,
+                };
+                let machine = target
+                    .check_readiness()
+                    .await
+                    .map_err(|error| Error::Integration(error.to_string()))?;
+                if expected.is_some_and(|expected| expected != &machine.id) {
+                    return Err(Error::Integration(
+                        "This Railway target reaches a different Huggler environment.".into(),
+                    ));
+                }
+                Ok(Self::RailwayCloudAgent {
+                    client: client.for_environment(machine.id.clone()),
+                    environment: machine.id,
+                })
+            }
+        }
+    }
+
+    pub fn client(&self) -> &Client {
+        match self {
+            Self::Ssh(connection) => &connection.client,
+            Self::RailwayCloudAgent { client, .. } => client,
+        }
+    }
+
+    pub fn environment(&self) -> &EnvironmentId {
+        match self {
+            Self::Ssh(connection) => &connection.environment,
+            Self::RailwayCloudAgent { environment, .. } => environment,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Machine {
@@ -139,8 +218,14 @@ pub enum ClientError {
 
 #[derive(Clone)]
 pub struct Client {
-    http: reqwest::Client,
+    transport: Transport,
     environment: Option<EnvironmentId>,
+}
+
+#[derive(Clone)]
+enum Transport {
+    Socket(reqwest::Client),
+    Railway(railway::Target),
 }
 
 impl Client {
@@ -152,7 +237,7 @@ impl Client {
             .timeout(Duration::from_secs(15))
             .build()?;
         Ok(Self {
-            http,
+            transport: Transport::Socket(http),
             environment: None,
         })
     }
@@ -163,19 +248,27 @@ impl Client {
     }
 
     pub async fn request(&self, request: Request) -> std::result::Result<Reply, ClientError> {
-        let response = self
-            .http
+        let call = Call {
+            environment: self.environment.clone(),
+            request,
+        };
+        match &self.transport {
+            Transport::Socket(http) => Self::request_socket(http, &call).await,
+            Transport::Railway(target) => target.request(&call).await,
+        }
+    }
+
+    async fn request_socket(
+        http: &reqwest::Client,
+        call: &Call,
+    ) -> std::result::Result<Reply, ClientError> {
+        let response = http
             .post("http://huggler/v1/machine")
-            .json(&Call {
-                environment: self.environment.clone(),
-                request,
-            })
+            .json(call)
             .send()
             .await?;
         if response.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
-            return Err(ClientError::Rejected(
-                "The request exceeds the machine's upload limit.".into(),
-            ));
+            return Err(ClientError::Rejected(BODY_LIMIT_MESSAGE.into()));
         }
         if !response.status().is_success() {
             return Err(ClientError::Protocol);
@@ -185,6 +278,45 @@ impl Client {
             serde_json::from_slice(&body).map_err(|_| ClientError::Protocol)?;
         reply.map_err(ClientError::Rejected)
     }
+}
+
+/// Relay one request from an authenticated SSH command to the local daemon.
+#[doc(hidden)]
+pub async fn relay_request(socket: &Path) -> Result<()> {
+    use std::io::{Read, Write};
+
+    let mut body = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take((BODY_LIMIT + 1) as u64)
+        .read_to_end(&mut body)?;
+    let reply = if body.len() > BODY_LIMIT {
+        Err(BODY_LIMIT_MESSAGE.into())
+    } else {
+        let Call {
+            environment,
+            request,
+        } = serde_json::from_slice(&body)?;
+        let mut client =
+            Client::new(socket).map_err(|error| Error::Integration(error.to_string()))?;
+        client.environment = environment;
+        match client.request(request).await {
+            Ok(reply) => Ok(reply),
+            Err(ClientError::Rejected(reason)) => Err(reason),
+            Err(error) => {
+                return Err(Error::Integration(format!(
+                    "Check that hugglerd serve is running: {error}"
+                )));
+            }
+        }
+    };
+    // Delimit the reply from login banners and CLI progress output.
+    writeln!(
+        std::io::stdout().lock(),
+        "\nhuggler: {}",
+        serde_json::to_string(&reply)?
+    )?;
+    Ok(())
 }
 
 /// Serve the desktop API on a socket inside a directory private to the SSH account.
