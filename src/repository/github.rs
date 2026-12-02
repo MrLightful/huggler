@@ -49,13 +49,31 @@ fragment PullRequest on PullRequest {
 }
 "#;
 
+const PULL_REQUEST_QUERY: &str = r#"
+query PullRequestByNumber($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) {
+    nameWithOwner
+    pullRequest(number: $number) {
+      number url title state createdAt
+      author {
+        login avatarUrl
+        ... on User { displayName: name }
+        ... on Organization { displayName: name }
+        ... on Mannequin { displayName: name }
+        ... on EnterpriseUserAccount { displayName: name }
+      }
+    }
+  }
+}
+"#;
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Details {
     id: String,
     number: u64,
     url: String,
-    state: String,
+    state: PullRequestState,
     is_draft: bool,
     base_ref_name: String,
     head_ref_oid: String,
@@ -180,12 +198,35 @@ pub struct BranchPullRequests {
     pub recent: Vec<PullRequest>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum PullRequestState {
     Open,
     Merged,
     Closed,
+    #[serde(other)]
     Unknown,
+}
+
+/// Read-only metadata for a GitHub pull request in the bound repository.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PullRequestSummary {
+    pub repository: String,
+    pub number: u64,
+    pub url: String,
+    pub title: String,
+    pub state: PullRequestState,
+    /// GitHub's ISO 8601 creation timestamp.
+    pub created_at: String,
+    pub author: Option<PullRequestAuthor>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestAuthor {
+    pub login: Option<String>,
+    pub display_name: Option<String>,
+    pub avatar_url: Option<String>,
 }
 
 /// A GitHub snapshot tied to the repository and head branch that returned it.
@@ -226,12 +267,7 @@ impl PullRequest {
     }
 
     pub fn state(&self) -> PullRequestState {
-        match self.details.state.as_str() {
-            "OPEN" => PullRequestState::Open,
-            "MERGED" => PullRequestState::Merged,
-            "CLOSED" => PullRequestState::Closed,
-            _ => PullRequestState::Unknown,
-        }
+        self.details.state
     }
 
     pub fn is_draft(&self) -> bool {
@@ -338,11 +374,7 @@ impl RepositoryClient {
     /// Read the bound repository's default branch from GitHub.
     pub async fn github_default_branch(&self) -> Result<String> {
         self.require_github()?;
-        let (owner, repo) = self
-            .binding
-            .repository
-            .split_once('/')
-            .ok_or_else(malformed)?;
+        let (owner, repo) = self.github_repository_parts()?;
         let data: Value = self
             .github_graphql(
                 "query PullRequestBase($owner: String!, $repo: String!) {\n\
@@ -390,6 +422,81 @@ impl RepositoryClient {
         }
     }
 
+    fn github_repository_parts(&self) -> Result<(&str, &str)> {
+        self.binding
+            .repository
+            .split_once('/')
+            .ok_or_else(malformed)
+    }
+
+    /// Read a pull request by its exact number in the bound GitHub repository.
+    /// Returns `Error::NotFound` for a missing pull request or an issue number.
+    pub async fn github_pull_request(&self, number: u64) -> Result<PullRequestSummary> {
+        self.require_github()?;
+        let query_number = i32::try_from(number)
+            .ok()
+            .filter(|number| *number > 0)
+            .ok_or_else(|| {
+                Error::Invalid("expected a positive GitHub pull request number".into())
+            })?;
+        let (owner, repo) = self.github_repository_parts()?;
+        let response = self
+            .github_graphql_response(
+                PULL_REQUEST_QUERY,
+                json!({"owner": owner, "repo": repo, "number": query_number}),
+            )
+            .await?;
+        let not_found = || Error::NotFound(format!("{}/pull/{number}", self.binding.repository));
+        let pull_request = response.pointer("/data/repository/pullRequest");
+        if pull_request.is_some_and(Value::is_null)
+            && matches!(response["errors"].as_array().map(Vec::as_slice), Some([error])
+                if error["type"] == "NOT_FOUND" && error["path"] == json!(["repository", "pullRequest"]))
+        {
+            return Err(not_found());
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct LookupRepository {
+            name_with_owner: String,
+            pull_request: Option<LookupPullRequest>,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct LookupPullRequest {
+            number: u64,
+            url: String,
+            title: String,
+            state: PullRequestState,
+            created_at: String,
+            author: Option<PullRequestAuthor>,
+        }
+
+        #[derive(Deserialize)]
+        struct Lookup {
+            repository: Option<LookupRepository>,
+        }
+
+        let data: Lookup = Self::github_graphql_data(response)?;
+        let repository = data
+            .repository
+            .ok_or_else(|| Error::NotFound("GitHub repository".into()))?;
+        let pr = repository.pull_request.ok_or_else(not_found)?;
+        if pr.number != number {
+            return Err(malformed());
+        }
+        Ok(PullRequestSummary {
+            repository: repository.name_with_owner,
+            number: pr.number,
+            url: pr.url,
+            title: pr.title,
+            state: pr.state,
+            created_at: pr.created_at,
+            author: pr.author,
+        })
+    }
+
     /// Read open requests and the most recently updated retired requests using this head branch.
     /// A fork can return a PR whose base is in another GitHub repository.
     pub async fn github_pull_requests(&self, branch: &str) -> Result<BranchPullRequests> {
@@ -397,11 +504,7 @@ impl RepositoryClient {
         if branch.trim().is_empty() {
             return Err(Error::Invalid("expected a head branch name".into()));
         }
-        let (owner, repo) = self
-            .binding
-            .repository
-            .split_once('/')
-            .ok_or_else(malformed)?;
+        let (owner, repo) = self.github_repository_parts()?;
         let data: BranchQuery = self
             .github_graphql(
                 BRANCH_QUERY,
@@ -507,7 +610,11 @@ impl RepositoryClient {
         query: &str,
         variables: Value,
     ) -> Result<T> {
-        let response = tokio::time::timeout(
+        Self::github_graphql_data(self.github_graphql_response(query, variables).await?)
+    }
+
+    async fn github_graphql_response(&self, query: &str, variables: Value) -> Result<Value> {
+        tokio::time::timeout(
             std::time::Duration::from_secs(10),
             self.request(
                 Method::POST,
@@ -516,7 +623,10 @@ impl RepositoryClient {
             ),
         )
         .await
-        .map_err(|_| Error::Integration("GitHub request timed out".into()))??;
+        .map_err(|_| Error::Integration("GitHub request timed out".into()))?
+    }
+
+    fn github_graphql_data<T: DeserializeOwned>(response: Value) -> Result<T> {
         if response.get("errors").is_some() {
             return Err(Error::Integration(
                 "GitHub rejected the pull request request".into(),
