@@ -1,3 +1,10 @@
+mod project;
+pub use project::{
+    EffectiveMcpServer, EffectiveMcpSettings, McpConfigOrigin, McpProjectAvailability,
+    McpProjectTarget, ProjectMcpEdit,
+};
+pub(crate) use project::{read_effective, write_project};
+
 use crate::providers::{
     probe::open_codex_probe,
     rpc::{Rpc, protocol},
@@ -51,7 +58,7 @@ pub enum McpEdit {
     Remove,
 }
 
-/// Result of saving the base user configuration.
+/// Result of saving a Codex configuration setting.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum McpWriteOutcome {
     Saved,
