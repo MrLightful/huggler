@@ -33,7 +33,7 @@ pub enum Target {
 /// while using the client so a forwarded socket stays open.
 #[non_exhaustive]
 pub enum Connection {
-    Ssh(ssh::Connection),
+    Ssh(Box<ssh::Connection>),
     RailwayCloudAgent {
         client: Client,
         environment: EnvironmentId,
@@ -51,6 +51,7 @@ impl Connection {
                 };
                 ssh::Connection::open_with_config(&target, expected, config.as_deref())
                     .await
+                    .map(Box::new)
                     .map(Self::Ssh)
             }
             Target::RailwayCloudAgent(target) => {
