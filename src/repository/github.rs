@@ -54,7 +54,9 @@ query PullRequestByNumber($owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) {
     nameWithOwner
     pullRequest(number: $number) {
-      number url title state createdAt
+      number url title state createdAt body isDraft baseRefName headRefName headRefOid
+      reviewDecision mergeable mergeStateStatus
+      headRepository { nameWithOwner }
       author {
         login avatarUrl
         ... on User { displayName: name }
@@ -198,15 +200,26 @@ pub struct BranchPullRequests {
     pub recent: Vec<PullRequest>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PullRequestState {
+    #[serde(alias = "OPEN")]
     Open,
+    #[serde(alias = "MERGED")]
     Merged,
+    #[serde(alias = "CLOSED")]
     Closed,
     #[serde(other)]
     Unknown,
 }
+
+/// A pull request number within a bound repository.
+#[derive(
+    Clone, Copy, Debug, Deserialize, Eq, PartialEq, serde::Serialize, rmcp::schemars::JsonSchema,
+)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(transparent)]
+pub struct PullRequestNumber(pub u64);
 
 /// Read-only metadata for a GitHub pull request in the bound repository.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -432,27 +445,86 @@ impl RepositoryClient {
     /// Read a pull request by its exact number in the bound GitHub repository.
     /// Returns `Error::NotFound` for a missing pull request or an issue number.
     pub async fn github_pull_request(&self, number: u64) -> Result<PullRequestSummary> {
+        let (_, summary) = self
+            .github_exact_pull_request(PullRequestNumber(number))
+            .await?;
+        Ok(summary)
+    }
+
+    pub(super) async fn github_exact_pull_request(
+        &self,
+        number: PullRequestNumber,
+    ) -> Result<(Value, PullRequestSummary)> {
         self.require_github()?;
-        let query_number = i32::try_from(number)
+        let query_number = i32::try_from(number.0)
             .ok()
             .filter(|number| *number > 0)
             .ok_or_else(|| {
                 Error::Invalid("expected a positive GitHub pull request number".into())
             })?;
         let (owner, repo) = self.github_repository_parts()?;
-        let response = self
-            .github_graphql_response(
-                PULL_REQUEST_QUERY,
-                json!({"owner": owner, "repo": repo, "number": query_number}),
-            )
-            .await?;
-        let not_found = || Error::NotFound(format!("{}/pull/{number}", self.binding.repository));
-        let pull_request = response.pointer("/data/repository/pullRequest");
-        if pull_request.is_some_and(Value::is_null)
-            && matches!(response["errors"].as_array().map(Vec::as_slice), Some([error])
-                if error["type"] == "NOT_FOUND" && error["path"] == json!(["repository", "pullRequest"]))
+        let (mut response, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            self.request_page(
+                Method::POST,
+                "/graphql",
+                Some(json!({
+                    "query": PULL_REQUEST_QUERY,
+                    "variables": {"owner": owner, "repo": repo, "number": query_number}
+                })),
+                &[],
+            ),
+        )
+        .await
+        .map_err(|_| Error::Integration("GitHub request timed out".into()))??;
+        if response["errors"]
+            .as_array()
+            .is_some_and(|errors| errors.iter().any(|error| error["type"] == "RATE_LIMITED"))
         {
-            return Err(not_found());
+            return Err(Error::RepositoryRateLimited);
+        }
+        let not_found =
+            || Error::NotFound(format!("{}/pull/{}", self.binding.repository, number.0));
+        let pull_request = response.pointer("/data/repository/pullRequest");
+        if let Some(errors) = response["errors"].as_array() {
+            if let [error] = errors.as_slice()
+                && error["type"] == "NOT_FOUND"
+            {
+                if error["path"] == json!(["repository"]) {
+                    return Err(Error::NotFound("GitHub repository".into()));
+                }
+                if pull_request.is_some_and(Value::is_null)
+                    && error["path"] == json!(["repository", "pullRequest"])
+                {
+                    return Err(not_found());
+                }
+            }
+            let optional_fields = [
+                "author",
+                "body",
+                "isDraft",
+                "baseRefName",
+                "headRefName",
+                "headRefOid",
+                "headRepository",
+                "reviewDecision",
+                "mergeable",
+                "mergeStateStatus",
+            ];
+            let partial = pull_request.is_some_and(Value::is_object)
+                && !errors.is_empty()
+                && errors.iter().all(|error| {
+                    error["path"].as_array().is_some_and(|path| {
+                        matches!(path.as_slice(), [repository, pull, field, ..]
+                            if repository == "repository" && pull == "pullRequest"
+                                && field.as_str().is_some_and(|field| optional_fields.contains(&field)))
+                    })
+                });
+            if partial {
+                response.as_object_mut().unwrap().remove("errors");
+            } else if errors.iter().any(|error| error["type"] == "FORBIDDEN") {
+                return Err(Error::Forbidden);
+            }
         }
 
         #[derive(Deserialize)]
@@ -465,7 +537,7 @@ impl RepositoryClient {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct LookupPullRequest {
-            number: u64,
+            number: PullRequestNumber,
             url: String,
             title: String,
             state: PullRequestState,
@@ -478,23 +550,34 @@ impl RepositoryClient {
             repository: Option<LookupRepository>,
         }
 
+        let fields = response
+            .pointer("/data/repository/pullRequest")
+            .cloned()
+            .unwrap_or(Value::Null);
         let data: Lookup = Self::github_graphql_data(response)?;
         let repository = data
             .repository
             .ok_or_else(|| Error::NotFound("GitHub repository".into()))?;
         let pr = repository.pull_request.ok_or_else(not_found)?;
-        if pr.number != number {
+        if pr.number != number
+            || !repository
+                .name_with_owner
+                .eq_ignore_ascii_case(&self.binding.repository)
+        {
             return Err(malformed());
         }
-        Ok(PullRequestSummary {
-            repository: repository.name_with_owner,
-            number: pr.number,
-            url: pr.url,
-            title: pr.title,
-            state: pr.state,
-            created_at: pr.created_at,
-            author: pr.author,
-        })
+        Ok((
+            fields,
+            PullRequestSummary {
+                repository: repository.name_with_owner,
+                number: pr.number.0,
+                url: pr.url,
+                title: pr.title,
+                state: pr.state,
+                created_at: pr.created_at,
+                author: pr.author,
+            },
+        ))
     }
 
     /// Read open requests and the most recently updated retired requests using this head branch.

@@ -88,7 +88,7 @@ impl Database {
         let checkout = self
             .db
             .query_row(
-                "SELECT common_dir,base_commit FROM worktree WHERE path=?1
+                "SELECT common_dir,base_commit FROM worktree WHERE path=?1 AND attachment_only=0
              UNION ALL
              SELECT a.common_dir,a.base_commit FROM allocated_workspace a
              JOIN project p ON p.id=a.project WHERE p.root=?1",

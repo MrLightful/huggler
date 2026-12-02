@@ -500,6 +500,9 @@ async fn host_presentation_reaches_provider_discovery_dispatch_and_peer_prompt()
         ("tool_search", "find"),
         ("thread_send", "deliver"),
         ("create_threads", "start_peer"),
+        ("thread_read", "read_conversation"),
+        #[cfg(feature = "application")]
+        ("repository_list", "repositories"),
     ];
     opts.agent_policy.allowed_tools = Some(aliases.map(|(key, _)| key.to_owned()).into());
     for (key, name) in aliases {
@@ -526,7 +529,12 @@ async fn host_presentation_reaches_provider_discovery_dispatch_and_peer_prompt()
         .send(
             CommandId("send".into()),
             root.clone(),
-            "exercise catalog".into(),
+            if cfg!(feature = "application") {
+                "exercise repository catalog"
+            } else {
+                "exercise catalog"
+            }
+            .into(),
         )?
         .run_id
         .unwrap();
@@ -574,4 +582,488 @@ async fn ambiguous_and_unknown_tool_names_are_rejected_at_open() -> Result<()> {
         assert!(matches!(Huggler::open(opts).await, Err(Error::Invalid(_))));
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn conversation_tools_manage_top_level_and_owned_threads_over_mcp() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let repo = dir.path().join("repo");
+    let other = dir.path().join("other");
+    checkout(&repo);
+    checkout(&other);
+    let mut options = HugglerOptions::new(dir.path().join("state"));
+    options.agent_tools = true;
+    options.claude_agent.executable =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/peer-acp.py");
+    let rt = Huggler::open(options.clone()).await?;
+    let project = rt.open_project(&repo)?;
+    let other = rt.open_project(&other)?;
+    let outside = launch(&rt, &other, "private project marker", Provider::ClaudeAgent);
+    let caller = launch(&rt, &project, "caller", Provider::ClaudeAgent);
+    let attachment_run = rt
+        .dispatch(Command {
+            id: CommandId("attach".into()),
+            thread_id: caller.clone(),
+            action: Action::EnqueueAttachments {
+                text: "attachment display fixture".into(),
+                files: vec![TextAttachment {
+                    name: "inventory.txt".into(),
+                    content: "raw attachment fixture contents".into(),
+                }],
+            },
+        })?
+        .run_id
+        .unwrap();
+    completed(&rt, &caller, &attachment_run).await;
+    let run = rt
+        .send(
+            CommandId("manage".into()),
+            caller.clone(),
+            format!("manage conversations {outside}"),
+        )?
+        .run_id
+        .unwrap();
+    completed(&rt, &caller, &run).await;
+    assert!(
+        rt.read(&caller)?
+            .messages
+            .iter()
+            .any(|message| message.text == "Managed conversations")
+    );
+    rt.close().await?;
+    let reopened = Huggler::open(options).await?;
+    assert_eq!(
+        reopened.thread_title(&caller)?.as_str(),
+        "Conversation manager"
+    );
+    let inventory = reopened
+        .threads()?
+        .into_iter()
+        .find(|thread| thread.name == "Inventory review")
+        .unwrap();
+    assert!(
+        reopened
+            .read(&inventory.id)?
+            .messages
+            .iter()
+            .any(|message| message.text == "Received conversation payload")
+    );
+    reopened.close().await
+}
+
+#[cfg(feature = "application")]
+#[tokio::test]
+async fn workspace_tools_discover_and_launch_over_mcp() -> Result<()> {
+    use std::process::Command as Git;
+    fn git(root: &Path, args: &[&str]) {
+        let output = Git::new("git")
+            .current_dir(root)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.com",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let dir = tempfile::tempdir()?;
+    let repo = dir.path().join("repo");
+    let foreign = dir.path().join("other");
+    let linked = dir.path().canonicalize()?.join("detached checkout");
+    checkout(&repo);
+    checkout(&foreign);
+    git(&repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    git(&repo, &["commit", "--allow-empty", "-m", "base"]);
+    git(&repo, &["branch", "launch-base"]);
+    git(&repo, &["commit", "--allow-empty", "-m", "next"]);
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            linked.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    git(
+        &repo,
+        &["remote", "add", "origin", foreign.to_str().unwrap()],
+    );
+    git(
+        &repo,
+        &["update-ref", "refs/remotes/origin/main", "launch-base"],
+    );
+    git(
+        &repo,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    let stale = dir.path().canonicalize()?.join("stale");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "stale-checkout",
+            stale.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    std::fs::rename(&stale, dir.path().join("moved"))?;
+    std::os::unix::fs::symlink(foreign.canonicalize()?, &stale)?;
+    let mut options = HugglerOptions::new(dir.path().join("state"));
+    options.agent_tools = true;
+    options.agent_policy.workspace_start_from_origin = true;
+    options.agent_policy.workspace_base_ref = Some("main".into());
+    options.claude_agent.executable =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/peer-acp.py");
+    let rt = Huggler::open(options.clone()).await?;
+    let project = rt.open_project(&repo)?;
+    let caller = launch(&rt, &project, "caller", Provider::ClaudeAgent);
+    let linked_project = rt.open_project(&linked)?;
+    assert!(matches!(
+        rt.setup_workspace(&linked_project.id, Path::new("/usr/bin/false"), &[])
+            .await?,
+        workspace::SetupStatus::Failed(_)
+    ));
+    let blocked_run = rt
+        .send(
+            CommandId("setup-blocks".into()),
+            caller.clone(),
+            format!("workspace setup rejection {}", json!(linked)),
+        )?
+        .run_id
+        .unwrap();
+    completed(&rt, &caller, &blocked_run).await;
+    assert_eq!(rt.threads()?.len(), 1);
+    assert_eq!(
+        rt.setup_workspace(&linked_project.id, Path::new("/usr/bin/true"), &[])
+            .await?,
+        workspace::SetupStatus::Ready
+    );
+    let args = json!({"linked": linked, "foreign": foreign.canonicalize()?, "stale": stale});
+    let run = rt
+        .send(
+            CommandId("workspaces".into()),
+            caller.clone(),
+            format!("workspace tools {args}"),
+        )?
+        .run_id
+        .unwrap();
+    completed(&rt, &caller, &run).await;
+    let expected: Value = serde_json::from_str(&rt.read(&caller)?.messages.last().unwrap().text)?;
+    assert!(expected["baseCommit"].is_string());
+    let managed = ThreadId(expected["threadId"].as_str().unwrap().into());
+    assert!(rt.launched_in_worktree(&managed)?);
+    rt.close().await?;
+
+    git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    let rt = std::sync::Arc::new(Huggler::open(options).await?);
+    let run = rt
+        .send(
+            CommandId("retry-workspaces".into()),
+            caller.clone(),
+            "retry workspace tools".into(),
+        )?
+        .run_id
+        .unwrap();
+    completed(&rt, &caller, &run).await;
+    let replay: Value = serde_json::from_str(&rt.read(&caller)?.messages.last().unwrap().text)?;
+    assert_eq!(expected, replay);
+    let threads = rt.threads()?;
+    assert_eq!(threads.len(), 4);
+    let linked_thread = threads
+        .iter()
+        .find(|thread| thread.name == "Linked checkout")
+        .unwrap();
+    rt.delete_thread(&linked_thread.id)?;
+    assert!(
+        rt.inspect_orphaned_worktrees()?
+            .entries
+            .iter()
+            .all(|entry| entry.path != linked)
+    );
+    assert!(linked.is_dir());
+    // A local Git smudge filter pauses checkout creation while the host
+    // revokes the active run's grant.
+    let root = dir.path().canonicalize()?;
+    let started = root.join("git-started");
+    let release = root.join("git-release");
+    let filter = root.join("checkout-filter");
+    std::fs::write(
+        &filter,
+        r#"touch "$1"
+for iteration in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  test -f "$2" && break
+  sleep 0.1
+done
+cat
+"#,
+    )?;
+    std::fs::write(
+        repo.join(".gitattributes"),
+        "pause filter=fixture
+",
+    )?;
+    std::fs::write(
+        repo.join("pause"),
+        "fixture
+",
+    )?;
+    git(&repo, &["add", ".gitattributes", "pause"]);
+    git(&repo, &["commit", "-m", "Pause checkout fixture"]);
+    let command = format!(
+        "sh '{}' '{}' '{}'",
+        filter.display(),
+        started.display(),
+        release.display(),
+    );
+    git(&repo, &["config", "filter.fixture.smudge", &command]);
+    let revoked_run = rt
+        .send(
+            CommandId("revoke-worktree".into()),
+            caller.clone(),
+            "revoke workspace launch".into(),
+        )?
+        .run_id
+        .unwrap();
+    timeout(Duration::from_secs(3), async {
+        while !started.is_file() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Git should reach the checkout filter");
+    let host = rt.clone();
+    let revoke_thread = caller.clone();
+    let revoke_run = revoked_run.clone();
+    let revocation = timeout(
+        Duration::from_secs(1),
+        tokio::task::spawn_blocking(move || host.revoke_agent_tools(&revoke_thread, &revoke_run)),
+    )
+    .await;
+    std::fs::write(release, "")?;
+    assert!(
+        revocation
+            .expect("host revocation should not wait for Git")
+            .unwrap()?
+    );
+    completed(&rt, &caller, &revoked_run).await;
+    assert_eq!(rt.threads()?.len(), 3);
+    rt.close().await
+}
+
+#[cfg(feature = "application")]
+#[tokio::test]
+async fn github_repository_tools_enforce_binding_and_read_exact_head_over_mcp() -> Result<()> {
+    use axum::{
+        Json, Router,
+        body::Body,
+        extract::Path as RoutePath,
+        http::{HeaderMap, Response, StatusCode, Uri},
+        routing::{get, post},
+    };
+    use repository::{AgentRepositoryAccess, Binding, Driver};
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct FixtureAccess;
+    impl AgentRepositoryAccess for FixtureAccess {
+        fn authorization(&self, binding: &Binding) -> Result<Option<String>> {
+            if binding.repository == "other/sdk" {
+                return Ok(None);
+            }
+            assert!(matches!(
+                binding.repository.as_str(),
+                "acme/sdk" | "fork/sdk"
+            ));
+            Ok(Some(format!("Bearer {}", binding.repository)))
+        }
+    }
+    let redirected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let redirect_hit = redirected.clone();
+    let sink_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let redirect_target = format!("http://{}/", sink_listener.local_addr()?);
+    let redirect_sink = Router::new().route(
+        "/",
+        get(move || {
+            redirect_hit.store(true, std::sync::atomic::Ordering::Relaxed);
+            async { StatusCode::BAD_REQUEST }
+        }),
+    );
+    let sink =
+        tokio::spawn(async move { axum::serve(sink_listener, redirect_sink).await.unwrap() });
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/github-pull-request-lookup.json"))?;
+    let requested = Arc::new(tokio::sync::Notify::new());
+    let released = Arc::new(tokio::sync::Notify::new());
+    let head = "a".repeat(40);
+    let route_head = head.clone();
+    let graphql_head = head.clone();
+    let router = Router::new().route("/graphql", post(move |headers: HeaderMap, Json(body): Json<Value>| {
+        let head = graphql_head.clone();
+        let fixture = fixture.clone();
+        async move {
+            assert_eq!(headers["authorization"], "Bearer acme/sdk");
+            assert!(body["query"].as_str().unwrap().contains("query PullRequestByNumber"));
+            let number = body["variables"]["number"].as_u64().unwrap();
+            assert_eq!(body["variables"], json!({"owner":"acme","repo":"sdk","number":number}));
+            if number == 13 {
+                return Json(json!({"data":{"repository":null},"errors":[
+                    {"type":"NOT_FOUND","path":["repository"]}
+                ]}));
+            }
+            let mut response = fixture[number.to_string()].clone();
+            if number != 8 {
+                let pull = &mut response["data"]["repository"]["pullRequest"];
+                pull["headRefOid"] = json!(head);
+                pull["headRefName"] = json!("topic");
+                pull["baseRefName"] = json!("main");
+                pull["headRepository"] = json!({"nameWithOwner": match number { 7 => "fork/sdk", 10 => "acme/sdk", _ => "other/sdk" }});
+                pull["body"] = json!("🧪".repeat(2400));
+            }
+            if number == 9 {
+                response["errors"] = json!([{"type":"FORBIDDEN","path":["repository","pullRequest","reviewDecision"]}]);
+            }
+            Json(response)
+        }
+    })).route("/repos/{owner}/sdk/{*item}", get({
+        let requested = requested.clone();
+        let released = released.clone();
+        move |RoutePath((owner, item)): RoutePath<(String, String)>, headers: HeaderMap, uri: Uri| {
+            let head = route_head.clone();
+            let redirect_target = redirect_target.clone();
+            let requested = requested.clone();
+            let released = released.clone();
+            async move {
+                assert_eq!(headers["authorization"], format!("Bearer {owner}/sdk"));
+                let query = uri.query().unwrap_or_default();
+                let page_two = query.split('&').any(|part| part == "page=2");
+                let mut response = Response::builder().header("content-type", "application/json");
+                let value = match item.as_str() {
+                    path if path == format!("commits/{head}/check-runs") => {
+                        if owner == "acme" {
+                            json!({"check_runs":[]})
+                        } else if page_two {
+                            json!({"check_runs":[{"name":"lint","status":"in_progress","conclusion":null}]})
+                        } else {
+                            response = response.header("link", "<https://invalid.example/?page=2>; rel=\"next\"");
+                            json!({"check_runs":[{"name":"test","status":"completed","conclusion":"success"}]})
+                        }
+                    }
+                    "pulls" => {
+                        let pull = |number, owner, state, merged_at: Option<&str>| json!({
+                            "number":number, "title":"Fixture PR", "state":state, "merged_at":merged_at,
+                            "head":{"ref":"topic","sha":head,"repo":{"full_name":format!("{owner}/sdk"),"owner":{"login":owner}}},
+                            "base":{"ref":"main"}
+                        });
+                        if query.contains("state=closed") {
+                            json!([pull(7,"fork","closed",Some("2026-01-01T00:00:00Z")),pull(9,"other","closed",None)])
+                        } else {
+                            json!([pull(10,"fork","open",None),pull(11,"other","open",None)])
+                        }
+                    }
+                    "issues/7" => json!({"number":7,"pull_request":{}}),
+                    "issues/12" => json!({"number":12,"title":"Fix me","state":"open","labels":[{"name":"bug"}]}),
+                    "issues/20" => {
+                        response = response.status(StatusCode::TOO_MANY_REQUESTS);
+                        Value::Null
+                    }
+                    "issues/21" => {
+                        response = response.status(StatusCode::FOUND).header("location", &redirect_target);
+                        Value::Null
+                    }
+                    "issues/23" => {
+                        response = response.status(StatusCode::FORBIDDEN);
+                        json!({"message":"You have exceeded a secondary rate limit."})
+                    }
+                    "issues/22" => {
+                        requested.notify_one();
+                        released.notified().await;
+                        json!({"number":22,"title":"Revoked data","state":"open"})
+                    }
+                    "issues" if page_two => json!([{"number":12,"title":"Fix me","state":"open"}]),
+                    "issues" => {
+                        response = response.header("link", "<https://invalid.example/?page=2>; rel=\"next\"");
+                        json!([{"number":7,"pull_request":{}}])
+                    }
+                    _ => panic!("unexpected fixture request {item}"),
+                };
+                response.body(Body::from(value.to_string())).unwrap()
+            }
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("repo");
+    let other = dir.path().join("other");
+    checkout(&root);
+    checkout(&other);
+    let mut options = HugglerOptions::new(dir.path().join("state"));
+    options.agent_tools = true;
+    options.agent_repository_access = Some(Arc::new(FixtureAccess));
+    options.claude_agent.executable =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/peer-acp.py");
+    let rt = Huggler::open(options).await?;
+    let project = rt.open_project(&root)?;
+    let other = rt.open_project(&other)?;
+    let base = rt.bind_repository(&project.id, Driver::GitHub, &origin, "acme/sdk")?;
+    let fork = rt.bind_repository(&project.id, Driver::GitHub, &origin, "fork/sdk")?;
+    let outside = rt.bind_repository(&other.id, Driver::GitHub, &origin, "other/sdk")?;
+    rt.bind_repository(&other.id, Driver::GitLab, &origin, "other/secondary")?;
+    let guest = launch(&rt, &other, "guest", Provider::ClaudeAgent);
+    let missing = rt
+        .send(
+            CommandId("missing-login".into()),
+            guest.clone(),
+            "git hosting login required".into(),
+        )?
+        .run_id
+        .unwrap();
+    completed(&rt, &guest, &missing).await;
+    let caller = launch(&rt, &project, "caller", Provider::ClaudeAgent);
+    let args = json!({"base":base.id,"fork":fork.id,"outside":outside.id});
+    let run = rt
+        .send(
+            CommandId("git-hosting".into()),
+            caller.clone(),
+            format!("git hosting tools {args}"),
+        )?
+        .run_id
+        .unwrap();
+    completed(&rt, &caller, &run).await;
+    assert!(rt.repository_links(&caller)?.is_empty());
+
+    let run = rt
+        .send(
+            CommandId("revoke-hosting".into()),
+            caller.clone(),
+            format!("revoke git hosting {}", base.id),
+        )?
+        .run_id
+        .unwrap();
+    timeout(Duration::from_secs(4), requested.notified())
+        .await
+        .expect("HTTP fixture got the request");
+    assert!(rt.revoke_agent_tools(&caller, &run)?);
+    released.notify_one();
+    completed(&rt, &caller, &run).await;
+    assert!(!redirected.load(std::sync::atomic::Ordering::Relaxed));
+    server.abort();
+    sink.abort();
+    rt.close().await
 }
