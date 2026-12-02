@@ -103,11 +103,17 @@ for line in sys.stdin:
         text = params["prompt"][0]["text"]
         tools = mcp("tools/list", {})["result"]["tools"]
         if client["name"] == "atlas":
-            if text == "exercise catalog":
+            if text in {"exercise catalog", "exercise repository catalog"}:
                 assert {t["name"] for t in tools} == {"find", "capabilities"}
                 available = call("capabilities")
-                assert available["deferred"] and set(available["tools"]) == {
-                    "find", "capabilities", "start_peer", "deliver", "read_conversation"}
+                names = {"find", "capabilities", "start_peer", "deliver", "read_conversation"}
+                if text == "exercise repository catalog":
+                    names.add("repositories")
+                    assert call("repositories") == {"failure": "denied"}
+                    assert call("find", query="repositories")["tools"][0]["name"] == "repositories"
+                    assert call("repositories")["repositories"] == []
+                    assert call("find", query="pull_request_read")["tools"] == []
+                assert available["deferred"] and set(available["tools"]) == names
                 assert call("read_conversation") == {"failure": "denied"}
                 assert call("thread_search", query="author") == {"failure": "denied"}
                 assert call("find", query="read_conversation")["tools"][0]["name"] == "read_conversation"
@@ -263,6 +269,53 @@ for line in sys.stdin:
             finish(json.dumps(call("thread_launch", title="Managed checkout", clientRequestId="managed",
                 workspaceStrategy={"type": "worktree", "branch": "agent-checkout"},
                 prompt="report checkout")))
+        elif text.startswith("git hosting tools "):
+            args = json.loads(text.removeprefix("git hosting tools "))
+            base = {"bindingId": args["base"]}
+            assert call("repository_list")["repositories"] == [
+                {"bindingId": args["base"], "driver": "GitHub", "repository": "acme/sdk"},
+                {"bindingId": args["fork"], "driver": "GitHub", "repository": "fork/sdk"}]
+            assert call("pull_request_read", number=7)["code"] == "invalid"
+            assert call("pull_request_read", number=7, bindingId=args["outside"])["code"] == "forbidden"
+            assert call("pull_request_read", number=7, bindingId="made-up")["code"] == "forbidden"
+            pr = call("pull_request_read", number=7, **base)["pullRequest"]
+            assert pr["state"] == "merged" and pr["headRepository"] == "fork/sdk"
+            assert pr["bodyTruncated"] and len(pr["body"].encode()) <= 8192
+            assert call("pull_request_read", number=8, **base)["code"] == "not_found"
+            assert call("pull_request_read", number=13, **base)["code"] == "not_found"
+            closed = call("pull_request_read", number=9, **base)["pullRequest"]
+            assert closed["state"] == "closed" and closed["reviewDecision"] is None
+            prs = call("pull_request_list", headBranch="topic", **base)["pullRequests"]
+            assert [item["headRepository"] for item in prs] == ["fork/sdk", "other/sdk"]
+            owned = call("pull_request_list", headOwner="fork", **base)["pullRequests"]
+            assert [item["headRepository"] for item in owned] == ["fork/sdk"]
+            assert [pr["number"] for pr in call("pull_request_list", state="merged", **base)["pullRequests"]] == [7]
+            assert [pr["number"] for pr in call("pull_request_list", state="closed", **base)["pullRequests"]] == [9]
+            checks = call("pull_request_checks", number=7, expectedHeadCommit=pr["headCommit"], limit=1, **base)
+            assert checks["availability"] == "available" and checks["checks"][0]["state"] == "successful", checks
+            tail = call("pull_request_checks", number=7, cursor=checks["nextCursor"], **base)
+            assert tail["checks"][0]["state"] == "pending"
+            assert call("pull_request_checks", number=7, expectedHeadCommit="b" * 40, **base)["code"] == "conflict"
+            assert call("pull_request_checks", number=9, **base)["reason"] == "fork_binding_required"
+            empty = call("pull_request_checks", number=10, **base)
+            assert empty["availability"] == "available" and empty["checks"] == []
+            assert call("issue_read", number=7, **base)["code"] == "not_found"
+            assert call("issue_read", number=12, **base)["issue"]["labels"] == ["bug"]
+            page = call("issue_list", limit=1, **base)
+            assert page["issues"] == [] and page["nextCursor"]
+            assert call("issue_list", cursor=page["nextCursor"], state="closed", **base)["code"] == "invalid"
+            assert call("issue_list", cursor=page["nextCursor"], **base)["issues"][0]["number"] == 12
+            assert call("issue_read", number=20, **base)["code"] == "repository_rate_limited"
+            assert call("issue_read", number=23, **base)["code"] == "repository_rate_limited"
+            assert call("issue_read", number=21, **base)["code"] == "integration"
+            finish("Verified Git hosting tools")
+        elif text == "git hosting login required":
+            assert call("pull_request_read", number=7)["code"] == "login_required"
+            finish("Repository login required")
+        elif text.startswith("revoke git hosting "):
+            binding = text.removeprefix("revoke git hosting ")
+            assert call("issue_read", number=22, bindingId=binding)["code"] == "forbidden"
+            finish("Repository access revoked")
         elif text.startswith("manage conversations "):
             outside = text.removeprefix("manage conversations ")
             assert {"thread_read", "thread_search", "thread_wait", "thread_update"} <= {

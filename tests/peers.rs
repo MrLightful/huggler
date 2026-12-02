@@ -501,6 +501,8 @@ async fn host_presentation_reaches_provider_discovery_dispatch_and_peer_prompt()
         ("thread_send", "deliver"),
         ("create_threads", "start_peer"),
         ("thread_read", "read_conversation"),
+        #[cfg(feature = "application")]
+        ("repository_list", "repositories"),
     ];
     opts.agent_policy.allowed_tools = Some(aliases.map(|(key, _)| key.to_owned()).into());
     for (key, name) in aliases {
@@ -527,7 +529,12 @@ async fn host_presentation_reaches_provider_discovery_dispatch_and_peer_prompt()
         .send(
             CommandId("send".into()),
             root.clone(),
-            "exercise catalog".into(),
+            if cfg!(feature = "application") {
+                "exercise repository catalog"
+            } else {
+                "exercise catalog"
+            }
+            .into(),
         )?
         .run_id
         .unwrap();
@@ -855,5 +862,208 @@ cat
     );
     completed(&rt, &caller, &revoked_run).await;
     assert_eq!(rt.threads()?.len(), 3);
+    rt.close().await
+}
+
+#[cfg(feature = "application")]
+#[tokio::test]
+async fn github_repository_tools_enforce_binding_and_read_exact_head_over_mcp() -> Result<()> {
+    use axum::{
+        Json, Router,
+        body::Body,
+        extract::Path as RoutePath,
+        http::{HeaderMap, Response, StatusCode, Uri},
+        routing::{get, post},
+    };
+    use repository::{AgentRepositoryAccess, Binding, Driver};
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct FixtureAccess;
+    impl AgentRepositoryAccess for FixtureAccess {
+        fn authorization(&self, binding: &Binding) -> Result<Option<String>> {
+            if binding.repository == "other/sdk" {
+                return Ok(None);
+            }
+            assert!(matches!(
+                binding.repository.as_str(),
+                "acme/sdk" | "fork/sdk"
+            ));
+            Ok(Some(format!("Bearer {}", binding.repository)))
+        }
+    }
+    let redirected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let redirect_hit = redirected.clone();
+    let sink_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let redirect_target = format!("http://{}/", sink_listener.local_addr()?);
+    let redirect_sink = Router::new().route(
+        "/",
+        get(move || {
+            redirect_hit.store(true, std::sync::atomic::Ordering::Relaxed);
+            async { StatusCode::BAD_REQUEST }
+        }),
+    );
+    let sink =
+        tokio::spawn(async move { axum::serve(sink_listener, redirect_sink).await.unwrap() });
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/github-pull-request-lookup.json"))?;
+    let requested = Arc::new(tokio::sync::Notify::new());
+    let released = Arc::new(tokio::sync::Notify::new());
+    let head = "a".repeat(40);
+    let route_head = head.clone();
+    let graphql_head = head.clone();
+    let router = Router::new().route("/graphql", post(move |headers: HeaderMap, Json(body): Json<Value>| {
+        let head = graphql_head.clone();
+        let fixture = fixture.clone();
+        async move {
+            assert_eq!(headers["authorization"], "Bearer acme/sdk");
+            assert!(body["query"].as_str().unwrap().contains("query PullRequestByNumber"));
+            let number = body["variables"]["number"].as_u64().unwrap();
+            assert_eq!(body["variables"], json!({"owner":"acme","repo":"sdk","number":number}));
+            if number == 13 {
+                return Json(json!({"data":{"repository":null},"errors":[
+                    {"type":"NOT_FOUND","path":["repository"]}
+                ]}));
+            }
+            let mut response = fixture[number.to_string()].clone();
+            if number != 8 {
+                let pull = &mut response["data"]["repository"]["pullRequest"];
+                pull["headRefOid"] = json!(head);
+                pull["headRefName"] = json!("topic");
+                pull["baseRefName"] = json!("main");
+                pull["headRepository"] = json!({"nameWithOwner": match number { 7 => "fork/sdk", 10 => "acme/sdk", _ => "other/sdk" }});
+                pull["body"] = json!("🧪".repeat(2400));
+            }
+            if number == 9 {
+                response["errors"] = json!([{"type":"FORBIDDEN","path":["repository","pullRequest","reviewDecision"]}]);
+            }
+            Json(response)
+        }
+    })).route("/repos/{owner}/sdk/{*item}", get({
+        let requested = requested.clone();
+        let released = released.clone();
+        move |RoutePath((owner, item)): RoutePath<(String, String)>, headers: HeaderMap, uri: Uri| {
+            let head = route_head.clone();
+            let redirect_target = redirect_target.clone();
+            let requested = requested.clone();
+            let released = released.clone();
+            async move {
+                assert_eq!(headers["authorization"], format!("Bearer {owner}/sdk"));
+                let query = uri.query().unwrap_or_default();
+                let page_two = query.split('&').any(|part| part == "page=2");
+                let mut response = Response::builder().header("content-type", "application/json");
+                let value = match item.as_str() {
+                    path if path == format!("commits/{head}/check-runs") => {
+                        if owner == "acme" {
+                            json!({"check_runs":[]})
+                        } else if page_two {
+                            json!({"check_runs":[{"name":"lint","status":"in_progress","conclusion":null}]})
+                        } else {
+                            response = response.header("link", "<https://invalid.example/?page=2>; rel=\"next\"");
+                            json!({"check_runs":[{"name":"test","status":"completed","conclusion":"success"}]})
+                        }
+                    }
+                    "pulls" => {
+                        let pull = |number, owner, state, merged_at: Option<&str>| json!({
+                            "number":number, "title":"Fixture PR", "state":state, "merged_at":merged_at,
+                            "head":{"ref":"topic","sha":head,"repo":{"full_name":format!("{owner}/sdk"),"owner":{"login":owner}}},
+                            "base":{"ref":"main"}
+                        });
+                        if query.contains("state=closed") {
+                            json!([pull(7,"fork","closed",Some("2026-01-01T00:00:00Z")),pull(9,"other","closed",None)])
+                        } else {
+                            json!([pull(10,"fork","open",None),pull(11,"other","open",None)])
+                        }
+                    }
+                    "issues/7" => json!({"number":7,"pull_request":{}}),
+                    "issues/12" => json!({"number":12,"title":"Fix me","state":"open","labels":[{"name":"bug"}]}),
+                    "issues/20" => {
+                        response = response.status(StatusCode::TOO_MANY_REQUESTS);
+                        Value::Null
+                    }
+                    "issues/21" => {
+                        response = response.status(StatusCode::FOUND).header("location", &redirect_target);
+                        Value::Null
+                    }
+                    "issues/23" => {
+                        response = response.status(StatusCode::FORBIDDEN);
+                        json!({"message":"You have exceeded a secondary rate limit."})
+                    }
+                    "issues/22" => {
+                        requested.notify_one();
+                        released.notified().await;
+                        json!({"number":22,"title":"Revoked data","state":"open"})
+                    }
+                    "issues" if page_two => json!([{"number":12,"title":"Fix me","state":"open"}]),
+                    "issues" => {
+                        response = response.header("link", "<https://invalid.example/?page=2>; rel=\"next\"");
+                        json!([{"number":7,"pull_request":{}}])
+                    }
+                    _ => panic!("unexpected fixture request {item}"),
+                };
+                response.body(Body::from(value.to_string())).unwrap()
+            }
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("repo");
+    let other = dir.path().join("other");
+    checkout(&root);
+    checkout(&other);
+    let mut options = HugglerOptions::new(dir.path().join("state"));
+    options.agent_tools = true;
+    options.agent_repository_access = Some(Arc::new(FixtureAccess));
+    options.claude_agent.executable =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/peer-acp.py");
+    let rt = Huggler::open(options).await?;
+    let project = rt.open_project(&root)?;
+    let other = rt.open_project(&other)?;
+    let base = rt.bind_repository(&project.id, Driver::GitHub, &origin, "acme/sdk")?;
+    let fork = rt.bind_repository(&project.id, Driver::GitHub, &origin, "fork/sdk")?;
+    let outside = rt.bind_repository(&other.id, Driver::GitHub, &origin, "other/sdk")?;
+    rt.bind_repository(&other.id, Driver::GitLab, &origin, "other/secondary")?;
+    let guest = launch(&rt, &other, "guest", Provider::ClaudeAgent);
+    let missing = rt
+        .send(
+            CommandId("missing-login".into()),
+            guest.clone(),
+            "git hosting login required".into(),
+        )?
+        .run_id
+        .unwrap();
+    completed(&rt, &guest, &missing).await;
+    let caller = launch(&rt, &project, "caller", Provider::ClaudeAgent);
+    let args = json!({"base":base.id,"fork":fork.id,"outside":outside.id});
+    let run = rt
+        .send(
+            CommandId("git-hosting".into()),
+            caller.clone(),
+            format!("git hosting tools {args}"),
+        )?
+        .run_id
+        .unwrap();
+    completed(&rt, &caller, &run).await;
+    assert!(rt.repository_links(&caller)?.is_empty());
+
+    let run = rt
+        .send(
+            CommandId("revoke-hosting".into()),
+            caller.clone(),
+            format!("revoke git hosting {}", base.id),
+        )?
+        .run_id
+        .unwrap();
+    timeout(Duration::from_secs(4), requested.notified())
+        .await
+        .expect("HTTP fixture got the request");
+    assert!(rt.revoke_agent_tools(&caller, &run)?);
+    released.notify_one();
+    completed(&rt, &caller, &run).await;
+    assert!(!redirected.load(std::sync::atomic::Ordering::Relaxed));
+    server.abort();
+    sink.abort();
     rt.close().await
 }

@@ -24,6 +24,12 @@ When the host enables agent tools, supported providers receive a loopback Stream
 | `worktree_list` | List Git-registered checkouts of the caller's project, including detached worktrees. |
 | `project_refs` | List local and locally known remote-tracking branches. |
 | `thread_launch` | Start an independent conversation in the project root, an existing worktree, or a new managed worktree. Reuse `clientRequestId` for retries. |
+| `repository_list` | List bindings in the caller's project. |
+| `pull_request_read` | Read a GitHub pull request by exact number. |
+| `pull_request_list` | Page through GitHub pull requests by state and branch. |
+| `pull_request_checks` | Read check runs for the exact GitHub pull request head commit. |
+| `issue_read` | Read a GitHub issue by exact number. |
+| `issue_list` | Page through GitHub issues, excluding pull requests. |
 | `thread_list` | List other threads in the caller’s project. |
 | `thread_send` | Send to an idle or busy peer, or create a follow-up task on an owned child after settlement. |
 | `thread_interrupt` | Interrupt a specific authorized run. Queued work can proceed. A settled target returns its status. |
@@ -34,6 +40,8 @@ When the host enables agent tools, supported providers receive a loopback Stream
 Use the tool schemas exposed by MCP for arguments. Fields such as `threadId`, `runId`, and `clientRequestId` are camelCase. Retain a stable `clientRequestId` for retries of the same write and use a new one for a new intent.
 
 The project and worktree tools require the `application` feature. `thread_launch` uses the caller's provider instance and denies launches from plan mode. Hosts can set `workspace_base_ref` and `workspace_start_from_origin` in `AgentPolicy`. Remote bases use locally known refs. Fetching and configured setup commands belong to the host's workspace workflow.
+
+Repository tools require the `application` feature. Configure `HugglerOptions::agent_repository_access` with an `AgentRepositoryAccess` implementation to supply credentials and an optional default repository binding. Fork checks require a binding for the head repository in the same project and at the same service origin.
 
 ## Scope and policy
 

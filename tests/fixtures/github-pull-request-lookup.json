@@ -1,0 +1,69 @@
+{
+  "7": {
+    "data": {
+      "repository": {
+        "nameWithOwner": "Acme/SDK",
+        "pullRequest": {
+          "number": 7,
+          "url": "https://github.com/Acme/SDK/pull/7",
+          "title": "Improve repository lookup",
+          "state": "MERGED",
+          "createdAt": "2026-11-23T10:30:00Z",
+          "author": {
+            "login": "octocat",
+            "displayName": "The Octocat",
+            "avatarUrl": "https://avatars.githubusercontent.com/u/583231"
+          }
+        }
+      }
+    }
+  },
+  "8": {
+    "data": {
+      "repository": {
+        "nameWithOwner": "Acme/SDK",
+        "pullRequest": null
+      }
+    },
+    "errors": [
+      {
+        "type": "NOT_FOUND",
+        "path": ["repository", "pullRequest"],
+        "message": "Could not resolve to a PullRequest with the number of 8."
+      }
+    ]
+  },
+  "9": {
+    "data": {
+      "repository": {
+        "nameWithOwner": "Acme/SDK",
+        "pullRequest": {
+          "number": 9,
+          "url": "https://github.com/Acme/SDK/pull/9",
+          "title": "Retired proposal",
+          "state": "CLOSED",
+          "createdAt": "2026-11-24T10:30:00Z",
+          "author": null
+        }
+      }
+    }
+  },
+  "10": {
+    "data": {
+      "repository": {
+        "nameWithOwner": "Acme/SDK",
+        "pullRequest": {
+          "number": 10,
+          "url": "https://github.com/Acme/SDK/pull/10",
+          "title": "Update dependencies",
+          "state": "OPEN",
+          "createdAt": "2026-11-25T10:30:00Z",
+          "author": {
+            "login": "dependabot",
+            "avatarUrl": "https://avatars.githubusercontent.com/in/29110"
+          }
+        }
+      }
+    }
+  }
+}

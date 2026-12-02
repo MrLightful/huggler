@@ -42,6 +42,7 @@ id!(RequestId);
 id!(NativeThreadId);
 id!(NativeTurnId);
 id!(ProviderInstanceId);
+id!(GitCommit);
 
 impl ProviderInstanceId {
     pub fn as_str(&self) -> &str {
@@ -1009,6 +1010,11 @@ pub enum Error {
     Invalid(String),
     #[error("host integration: {0}")]
     Integration(String),
+    #[error("repository service rate limited the request")]
+    RepositoryRateLimited,
+    #[error("pull request head changed to {0}")]
+    #[serde(rename = "conflict")]
+    RepositoryHeadChanged(GitCommit),
     #[error("unsupported operation: {0}")]
     Unsupported(String),
     #[error("unsupported state schema version {0}")]

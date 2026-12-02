@@ -28,6 +28,8 @@ use tokio::{net::TcpListener, sync::watch};
 
 #[cfg(feature = "application")]
 mod project_tools;
+#[cfg(feature = "application")]
+mod repository_tools;
 
 fn bearer(headers: &HeaderMap) -> HostResult<&str> {
     headers
@@ -829,7 +831,7 @@ impl AgentServer {
     fn all_tools() -> rmcp::handler::server::router::tool::ToolRouter<Self> {
         let tools = Self::tool_router();
         #[cfg(feature = "application")]
-        let tools = tools + Self::workspace_tool_router();
+        let tools = tools + Self::workspace_tool_router() + Self::repository_tool_router();
         tools
     }
 }

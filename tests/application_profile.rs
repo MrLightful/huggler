@@ -1363,6 +1363,99 @@ async fn project_services_and_ordered_watch_delivery() -> Result<()> {
 
 #[cfg(feature = "application")]
 #[tokio::test]
+async fn github_pull_request_lookup_uses_the_bound_repository_and_exact_number() -> Result<()> {
+    use axum::{Json, Router, http::HeaderMap, routing::post};
+    use repository::{
+        Driver,
+        github::{PullRequestNumber, PullRequestState},
+    };
+    use serde_json::{Value, json};
+
+    let fixtures: Value =
+        serde_json::from_str(include_str!("fixtures/github-pull-request-lookup.json"))?;
+    let router = Router::new().route(
+        "/graphql",
+        post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            assert_eq!(headers["authorization"], "Bearer recorded");
+            let query = body["query"].as_str().unwrap().trim();
+            assert!(query.starts_with("query PullRequestByNumber("));
+            assert!(query.contains("repository(owner: $owner, name: $repo)"));
+            assert!(query.contains("pullRequest(number: $number)"));
+            let number = body["variables"]["number"].as_u64().unwrap();
+            assert_eq!(
+                body["variables"],
+                json!({"owner": "acme", "repo": "sdk", "number": number})
+            );
+            let response = fixtures.get(number.to_string()).unwrap().clone();
+            async move { Json(response) }
+        }),
+    );
+    let (endpoint, server) = serve_router(router).await;
+    let directory = tempfile::tempdir()?;
+    let rt = Huggler::open(options(&directory.path().join("state"))).await?;
+    let root = directory.path().join("repo");
+    checkout(&root);
+    let project = rt.open_project(&root)?;
+    let binding = rt.bind_repository(
+        &project.id,
+        Driver::GitHub,
+        &format!("http://{endpoint}"),
+        "acme/sdk",
+    )?;
+    let client = rt.repository_client(&project.id, &binding.id, Some("Bearer recorded"))?;
+
+    for state in [
+        PullRequestState::Open,
+        PullRequestState::Merged,
+        PullRequestState::Closed,
+    ] {
+        assert_eq!(
+            serde_json::from_value::<PullRequestState>(serde_json::to_value(state)?)?,
+            state
+        );
+    }
+
+    let pr = client.github_pull_request(PullRequestNumber(7)).await?;
+    assert_eq!(pr.repository, "Acme/SDK");
+    assert_eq!(pr.number, PullRequestNumber(7));
+    assert_eq!(pr.url, "https://github.com/Acme/SDK/pull/7");
+    assert_eq!(pr.title, "Improve repository lookup");
+    assert_eq!(pr.state, PullRequestState::Merged);
+    assert_eq!(pr.created_at, "2026-11-23T10:30:00Z");
+    let author = pr.author.unwrap();
+    assert_eq!(author.login.as_deref(), Some("octocat"));
+    assert_eq!(author.display_name.as_deref(), Some("The Octocat"));
+    assert_eq!(
+        author.avatar_url.as_deref(),
+        Some("https://avatars.githubusercontent.com/u/583231")
+    );
+
+    assert!(matches!(
+        client.github_pull_request(PullRequestNumber(8)).await,
+        Err(Error::NotFound(item)) if item == "acme/sdk/pull/8"
+    ));
+    let pr = client.github_pull_request(PullRequestNumber(9)).await?;
+    assert_eq!(pr.state, PullRequestState::Closed);
+    assert_eq!(pr.author, None);
+    let pr = client.github_pull_request(PullRequestNumber(10)).await?;
+    assert_eq!(pr.state, PullRequestState::Open);
+    let author = pr.author.unwrap();
+    assert_eq!(author.login.as_deref(), Some("dependabot"));
+    assert_eq!(author.display_name, None);
+    assert!(author.avatar_url.is_some());
+
+    for number in [0, i32::MAX as u64 + 1] {
+        assert!(matches!(
+            client.github_pull_request(PullRequestNumber(number)).await,
+            Err(Error::Invalid(_))
+        ));
+    }
+    server.abort();
+    rt.close().await
+}
+
+#[cfg(feature = "application")]
+#[tokio::test]
 async fn github_pull_request_updates_are_bound_and_revalidate_the_head() -> Result<()> {
     use axum::{Json, Router, http::HeaderMap, routing::post};
     use repository::{
