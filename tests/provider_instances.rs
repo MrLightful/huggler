@@ -1334,3 +1334,301 @@ async fn external_server_rejects_invalid_credentials() {
     ));
     rt.close().await.unwrap();
 }
+
+// Qualified with Codex CLI 0.172.0 over app-server JSON-RPC on stdio:
+// config/read is native. config/batchWrite rejects the project layer
+// (configLayerReadonly), so project mutations use the local TOML fallback.
+#[tokio::test]
+#[ignore = "requires a local Codex app-server executable; uses an isolated home and no inference"]
+async fn codex_project_mcp_settings_with_native_app_server() {
+    exercise_project_mcp_settings("codex").await;
+}
+
+#[tokio::test]
+async fn codex_project_mcp_settings_with_fixture() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/project-mcp-codex.py");
+    exercise_project_mcp_settings(fixture.to_str().unwrap()).await;
+}
+
+async fn exercise_project_mcp_settings(executable_path: &str) {
+    use huggler::providers::codex::mcp_settings::{
+        McpProjectAvailability, McpWriteOutcome, ProjectMcpEdit,
+    };
+
+    let (temp, root) = checkout();
+    let git = |args: &[&str]| {
+        assert!(
+            Process::new("git")
+                .current_dir(&root)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.org",
+        "commit",
+        "--quiet",
+        "--allow-empty",
+        "-m",
+        "initial",
+    ]);
+    let linked = temp.path().canonicalize().unwrap().join("linked checkout");
+    git(&[
+        "worktree",
+        "add",
+        "--quiet",
+        "-b",
+        "linked",
+        linked.to_str().unwrap(),
+    ]);
+    let home = temp.path().canonicalize().unwrap().join("codex-home");
+    fs::create_dir(&home).unwrap();
+    let user_file = home.join("config.toml");
+    let user_text = format!(
+        "[mcp_servers.\"example.docs\"]\nurl = \"https://example.org/mcp\"\n[mcp_servers.stdio]\ncommand = \"echo\"\nargs = [\"user\"]\n[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+        root.display(),
+    );
+    fs::write(&user_file, &user_text).unwrap();
+    let wrapper = temp.path().join("codex-wrapper");
+    executable(
+        &wrapper,
+        &format!(
+            "#!/bin/sh\nexport CODEX_HOME='{}'\nexec '{}' \"$@\"\n",
+            home.display(),
+            executable_path
+        ),
+    );
+    let mut options = HugglerOptions::new(temp.path().join("state"));
+    options.codex.executable = wrapper;
+    let rt = Huggler::open(options).await.unwrap();
+    let read = |cwd: PathBuf| async {
+        rt.read_effective_mcp_settings("codex", cwd)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let write = |cwd, revision, edit| {
+        rt.write_project_mcp_settings("codex", cwd, revision, "example.docs".into(), edit)
+    };
+
+    let main = read(root.clone()).await;
+    assert_eq!(
+        main.project.availability,
+        McpProjectAvailability::MissingDirectory
+    );
+    let server = &main.servers[0];
+    assert!(server.server.enabled);
+    assert!(server.enabled_origin.is_none());
+    assert_eq!(
+        server.connection_origin.as_ref().unwrap().file.as_ref(),
+        Some(&user_file)
+    );
+    assert_eq!(main.project.file, root.join(".codex/config.toml"));
+    let outcome = write(root.clone(), main.revision, ProjectMcpEdit::Disable)
+        .await
+        .unwrap();
+    assert!(outcome == McpWriteOutcome::Saved);
+    let main = read(root.clone()).await;
+    assert!(!main.servers[0].server.enabled);
+    assert_eq!(main.servers[0].project_enabled, Some(false));
+    assert_eq!(
+        main.servers[0]
+            .enabled_origin
+            .as_ref()
+            .unwrap()
+            .file
+            .as_ref(),
+        Some(&main.project.file)
+    );
+
+    let main_text = fs::read_to_string(&main.project.file).unwrap();
+    fs::write(
+        &main.project.file,
+        format!("{main_text}\n[mcp_servers.stdio]\nargs = [\"project\"]\n"),
+    )
+    .unwrap();
+    let main = read(root.clone()).await;
+    let stdio = main
+        .servers
+        .iter()
+        .find(|entry| entry.server.name == "stdio")
+        .unwrap();
+    assert_eq!(
+        stdio.connection_origin.as_ref().unwrap().file.as_ref(),
+        Some(&user_file)
+    );
+    assert_eq!(
+        stdio.args_origin.as_ref().unwrap().file.as_ref(),
+        Some(&main.project.file)
+    );
+
+    let linked_settings = read(linked.clone()).await;
+    assert!(linked_settings.servers[0].server.enabled);
+    assert_eq!(linked_settings.servers[0].project_enabled, None);
+    assert!(
+        write(
+            linked.clone(),
+            main.revision.clone(),
+            ProjectMcpEdit::Enable
+        )
+        .await
+        .is_err()
+    );
+    write(
+        linked.clone(),
+        linked_settings.revision,
+        ProjectMcpEdit::Enable,
+    )
+    .await
+    .unwrap();
+    assert!(!read(root.clone()).await.servers[0].server.enabled);
+
+    let linked_settings = read(linked.clone()).await;
+    // A comment-only external change leaves Codex's semantic version intact.
+    let unrelated = "# preserve this comment\n";
+    let previous = fs::read_to_string(&linked_settings.project.file).unwrap();
+    fs::write(
+        &linked_settings.project.file,
+        format!("{unrelated}{previous}"),
+    )
+    .unwrap();
+    assert!(
+        write(
+            linked.clone(),
+            linked_settings.revision,
+            ProjectMcpEdit::Disable
+        )
+        .await
+        .is_err()
+    );
+    let linked_settings = read(linked.clone()).await;
+    assert_eq!(linked_settings.servers[0].project_enabled, Some(true));
+    write(
+        linked.clone(),
+        linked_settings.revision,
+        ProjectMcpEdit::Inherit,
+    )
+    .await
+    .unwrap();
+    assert!(
+        fs::read_to_string(&linked_settings.project.file)
+            .unwrap()
+            .starts_with(unrelated)
+    );
+    let inherited = read(linked.clone()).await;
+    assert_eq!(inherited.servers[0].project_enabled, None);
+    assert!(inherited.servers[0].server.enabled);
+
+    let (first, second) = tokio::join!(
+        write(
+            linked.clone(),
+            inherited.revision.clone(),
+            ProjectMcpEdit::Enable
+        ),
+        write(
+            linked.clone(),
+            inherited.revision.clone(),
+            ProjectMcpEdit::Enable
+        ),
+    );
+    assert_ne!(first.is_ok(), second.is_ok());
+
+    // A closer directory's trusted project layer takes precedence.
+    let nested = linked.join("subdir");
+    fs::create_dir_all(nested.join(".codex")).unwrap();
+    fs::write(nested.join(".codex/config.toml"), &previous).unwrap();
+    let nested_settings = read(nested.clone()).await;
+    assert_eq!(nested_settings.project.file, inherited.project.file);
+    assert!(
+        write(
+            nested.clone(),
+            nested_settings.revision,
+            ProjectMcpEdit::Disable
+        )
+        .await
+        .unwrap()
+            == McpWriteOutcome::Overridden
+    );
+    assert!(!read(linked.clone()).await.servers[0].server.enabled);
+    assert!(read(nested).await.servers[0].server.enabled);
+
+    let nested = linked.join("subdir");
+    fs::write(
+        nested.join(".codex/config.toml"),
+        "[mcp_servers.nested]\nurl = \"https://example.org/nested\"\n",
+    )
+    .unwrap();
+    let nested_settings = read(nested.clone()).await;
+    assert!(matches!(
+        rt.write_project_mcp_settings(
+            "codex",
+            &nested,
+            nested_settings.revision,
+            "nested".into(),
+            ProjectMcpEdit::Disable
+        )
+        .await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(!read(linked.clone()).await.servers[0].server.enabled);
+
+    // An explicit worktree trust setting takes precedence over main's trust.
+    let untrusted = format!(
+        "{user_text}[projects.\"{}\"]\ntrust_level = \"untrusted\"\n",
+        linked.display()
+    );
+    assert_eq!(fs::read_to_string(&user_file).unwrap(), user_text);
+    fs::write(&user_file, &untrusted).unwrap();
+    let linked_settings = read(linked.clone()).await;
+    assert!(linked_settings.servers[0].server.enabled);
+    assert_eq!(
+        linked_settings.project.availability,
+        McpProjectAvailability::Inactive
+    );
+    assert!(
+        write(
+            linked.clone(),
+            linked_settings.revision,
+            ProjectMcpEdit::Inherit
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(fs::read_to_string(user_file).unwrap(), untrusted);
+    assert!(!read(root.clone()).await.servers[0].server.enabled);
+    let other = temp
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("untrusted checkout");
+    git(&[
+        "worktree",
+        "add",
+        "--quiet",
+        "-b",
+        "untrusted",
+        other.to_str().unwrap(),
+    ]);
+    let explicitly_untrusted = format!(
+        "{untrusted}[projects.\"{}\"]\ntrust_level = \"untrusted\"\n",
+        other.display()
+    );
+    fs::write(home.join("config.toml"), explicitly_untrusted).unwrap();
+    let missing = read(other.clone()).await;
+    assert_eq!(
+        missing.project.availability,
+        McpProjectAvailability::MissingDirectory
+    );
+    assert!(
+        write(other.clone(), missing.revision, ProjectMcpEdit::Disable)
+            .await
+            .is_err()
+    );
+    assert!(!other.join(".codex").exists());
+    rt.close().await.unwrap();
+}

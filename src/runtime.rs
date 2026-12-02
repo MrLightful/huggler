@@ -940,6 +940,42 @@ impl Huggler {
         .await
     }
 
+    /// Read Codex's effective MCP settings and their configuration sources for this checkout.
+    /// Returns None for unsupported providers or Codex installations without config/read.
+    pub async fn read_effective_mcp_settings(
+        &self,
+        id: &str,
+        cwd: impl AsRef<Path>,
+    ) -> Result<Option<crate::providers::codex::mcp_settings::EffectiveMcpSettings>> {
+        self.discover_provider(id, cwd.as_ref(), async |instance, output, cwd| {
+            crate::providers::codex::mcp_settings::read_effective(&instance, &output, &cwd).await
+        })
+        .await
+    }
+
+    /// Change only the enabled override in this checkout's root .codex/config.toml.
+    /// Use the revision from read_effective_mcp_settings for the same instance and cwd.
+    /// Codex must recognize the checkout root as an active project layer. Symlinked targets
+    /// and layouts that only activate a different project directory are unavailable for editing.
+    /// Huggler serializes its own writes and checks the file before replacement.
+    /// External editors can still race between that check and replacement.
+    pub async fn write_project_mcp_settings(
+        &self,
+        id: &str,
+        cwd: impl AsRef<Path>,
+        revision: String,
+        name: String,
+        edit: crate::providers::codex::mcp_settings::ProjectMcpEdit,
+    ) -> Result<crate::providers::codex::mcp_settings::McpWriteOutcome> {
+        self.discover_provider(id, cwd.as_ref(), async move |instance, output, cwd| {
+            crate::providers::codex::mcp_settings::write_project(
+                &instance, &output, &cwd, &revision, &name, edit,
+            )
+            .await
+        })
+        .await
+    }
+
     async fn discover_provider<T: Send + 'static, F: Future<Output = Result<T>> + Send>(
         &self,
         id: &str,
