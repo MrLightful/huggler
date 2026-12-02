@@ -1365,10 +1365,7 @@ async fn project_services_and_ordered_watch_delivery() -> Result<()> {
 #[tokio::test]
 async fn github_pull_request_lookup_uses_the_bound_repository_and_exact_number() -> Result<()> {
     use axum::{Json, Router, http::HeaderMap, routing::post};
-    use repository::{
-        Driver,
-        github::{PullRequestNumber, PullRequestState},
-    };
+    use repository::{Driver, github::PullRequestState};
     use serde_json::{Value, json};
 
     let fixtures: Value =
@@ -1415,9 +1412,9 @@ async fn github_pull_request_lookup_uses_the_bound_repository_and_exact_number()
         );
     }
 
-    let pr = client.github_pull_request(PullRequestNumber(7)).await?;
+    let pr = client.github_pull_request(7).await?;
     assert_eq!(pr.repository, "Acme/SDK");
-    assert_eq!(pr.number, PullRequestNumber(7));
+    assert_eq!(pr.number, 7);
     assert_eq!(pr.url, "https://github.com/Acme/SDK/pull/7");
     assert_eq!(pr.title, "Improve repository lookup");
     assert_eq!(pr.state, PullRequestState::Merged);
@@ -1431,13 +1428,13 @@ async fn github_pull_request_lookup_uses_the_bound_repository_and_exact_number()
     );
 
     assert!(matches!(
-        client.github_pull_request(PullRequestNumber(8)).await,
+        client.github_pull_request(8).await,
         Err(Error::NotFound(item)) if item == "acme/sdk/pull/8"
     ));
-    let pr = client.github_pull_request(PullRequestNumber(9)).await?;
+    let pr = client.github_pull_request(9).await?;
     assert_eq!(pr.state, PullRequestState::Closed);
     assert_eq!(pr.author, None);
-    let pr = client.github_pull_request(PullRequestNumber(10)).await?;
+    let pr = client.github_pull_request(10).await?;
     assert_eq!(pr.state, PullRequestState::Open);
     let author = pr.author.unwrap();
     assert_eq!(author.login.as_deref(), Some("dependabot"));
@@ -1446,7 +1443,7 @@ async fn github_pull_request_lookup_uses_the_bound_repository_and_exact_number()
 
     for number in [0, i32::MAX as u64 + 1] {
         assert!(matches!(
-            client.github_pull_request(PullRequestNumber(number)).await,
+            client.github_pull_request(number).await,
             Err(Error::Invalid(_))
         ));
     }

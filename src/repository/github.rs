@@ -225,7 +225,7 @@ pub struct PullRequestNumber(pub u64);
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PullRequestSummary {
     pub repository: String,
-    pub number: PullRequestNumber,
+    pub number: u64,
     pub url: String,
     pub title: String,
     pub state: PullRequestState,
@@ -444,11 +444,10 @@ impl RepositoryClient {
 
     /// Read a pull request by its exact number in the bound GitHub repository.
     /// Returns `Error::NotFound` for a missing pull request or an issue number.
-    pub async fn github_pull_request(
-        &self,
-        number: PullRequestNumber,
-    ) -> Result<PullRequestSummary> {
-        let (_, summary) = self.github_exact_pull_request(number).await?;
+    pub async fn github_pull_request(&self, number: u64) -> Result<PullRequestSummary> {
+        let (_, summary) = self
+            .github_exact_pull_request(PullRequestNumber(number))
+            .await?;
         Ok(summary)
     }
 
@@ -571,7 +570,7 @@ impl RepositoryClient {
             fields,
             PullRequestSummary {
                 repository: repository.name_with_owner,
-                number: pr.number,
+                number: pr.number.0,
                 url: pr.url,
                 title: pr.title,
                 state: pr.state,
