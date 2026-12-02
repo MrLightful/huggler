@@ -35,6 +35,115 @@ async fn identify(client: &Client) -> EnvironmentId {
 }
 
 #[tokio::test]
+async fn railway_target_uses_the_daemon_socket_and_binds_environment() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::Builder::new()
+        .prefix("hg-railway-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let state = root.path().join("state");
+    let socket = state.join("control.sock");
+    let checkout = root.path().join("checkout");
+    git_init(&checkout);
+    let runtime = Arc::new(Huggler::open(HugglerOptions::new(state)).await.unwrap());
+    let (stop, shutdown) = tokio::sync::oneshot::channel();
+    let service = tokio::spawn(machine::serve(
+        runtime.clone(),
+        socket.clone(),
+        async move {
+            let _ = shutdown.await;
+        },
+    ));
+    let environment = identify(&Client::new(&socket).unwrap()).await;
+
+    // Replace the Railway CLI with its expected non-interactive SSH behavior.
+    let executable = root.path().join("railway");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_hugglerd"), root.path().join("hugglerd"))
+        .unwrap();
+    fs::write(
+        &executable,
+        r#"#!/bin/sh
+if [ "$#" = 3 ] && [ "$*" = 'ca list --json' ]; then
+    cat <<'JSON'
+[{"id":"ca_fixture","name":"fixture","projectId":"project-id","project":"Build","environmentId":"environment-id","environment":null,"status":"sleeping","createdAt":"2026-12-02T00:00:00Z"}]
+JSON
+    exit
+fi
+[ "$#" = 6 ] && [ "$*" = 'ca ssh ca_fixture -- hugglerd request' ] || exit 9
+printf 'login banner\n'
+dir=${0%/*}
+HUGGLER_MACHINE_STATE_DIR="$dir/state" exec "$dir/hugglerd" request
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let agents = machine::railway::list_agents(Some(&executable))
+        .await
+        .unwrap();
+    let [agent] = agents.as_slice() else {
+        panic!("expected one Railway Cloud Agent");
+    };
+    assert_eq!(agent.status, "sleeping");
+    assert_eq!(agent.project.as_deref(), Some("Build"));
+    assert_eq!(agent.environment_id, "environment-id");
+    assert_eq!(agent.environment, None);
+    let railway_target = agent.target(Some(executable.clone()));
+    let ready = railway_target.check_readiness().await.unwrap();
+    assert_eq!(ready.id, environment);
+    assert_eq!(ready.version, env!("CARGO_PKG_VERSION"));
+    let target = machine::Target::RailwayCloudAgent(railway_target.clone());
+    assert_eq!(
+        serde_json::from_str::<machine::Target>(&serde_json::to_string(&target).unwrap()).unwrap(),
+        target
+    );
+    let connection = machine::Connection::open(&target, Some(&environment))
+        .await
+        .unwrap();
+    assert_eq!(connection.environment(), &environment);
+    assert!(matches!(
+        connection
+            .client()
+            .request(Request::OpenProject { checkout })
+            .await
+            .unwrap(),
+        Reply::Project(_)
+    ));
+    let wrong = EnvironmentId("wrong".into());
+    let result = machine::Connection::open(&target, Some(&wrong)).await;
+    assert!(
+        matches!(result, Err(error) if error.to_string().contains("different Huggler environment"))
+    );
+    assert!(matches!(
+        connection.client().clone().for_environment(wrong)
+            .request(Request::List { project: huggler::ProjectId("unknown".into()) }).await,
+        Err(ClientError::Rejected(message)) if message.contains("different Huggler environment")
+    ));
+    assert!(matches!(
+        connection.client().request(Request::OpenProject {
+            checkout: PathBuf::from("x".repeat(2 * 1024 * 1024)),
+        }).await,
+        Err(ClientError::Rejected(message)) if message.contains("upload limit")
+    ));
+    let invalid = machine::Target::RailwayCloudAgent(machine::railway::Target {
+        agent: "--help".into(),
+        executable: Some(executable),
+    });
+    let result = machine::Connection::open(&invalid, None).await;
+    assert!(
+        matches!(result, Err(error) if error.to_string().contains("existing Cloud Agent name or ID"))
+    );
+
+    stop.send(()).unwrap();
+    service.await.unwrap().unwrap();
+    assert!(matches!(
+        railway_target.check_readiness().await,
+        Err(ClientError::Railway(message)) if message.contains("hugglerd serve")
+    ));
+    runtime.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn machine_reconnect_reuses_the_receipt_and_recovers_the_turn() {
     let root = tempfile::Builder::new()
         .prefix("hg-test-")
