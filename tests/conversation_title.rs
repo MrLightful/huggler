@@ -193,6 +193,8 @@ async fn existing_database_gets_title_revisions_without_losing_names() -> Result
          DROP TABLE archived_checkout;
          DROP TABLE archive_request;
          DROP TABLE thread_rename_receipt;
+         DROP TABLE agent_workspace_launch;
+         ALTER TABLE worktree DROP COLUMN attachment_only;
          DROP TABLE build_cache_policy;
          PRAGMA user_version=43;",
     )?;

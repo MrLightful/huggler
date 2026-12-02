@@ -643,3 +643,217 @@ async fn conversation_tools_manage_top_level_and_owned_threads_over_mcp() -> Res
     );
     reopened.close().await
 }
+
+#[cfg(feature = "application")]
+#[tokio::test]
+async fn workspace_tools_discover_and_launch_over_mcp() -> Result<()> {
+    use std::process::Command as Git;
+    fn git(root: &Path, args: &[&str]) {
+        let output = Git::new("git")
+            .current_dir(root)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.com",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let dir = tempfile::tempdir()?;
+    let repo = dir.path().join("repo");
+    let foreign = dir.path().join("other");
+    let linked = dir.path().canonicalize()?.join("detached checkout");
+    checkout(&repo);
+    checkout(&foreign);
+    git(&repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    git(&repo, &["commit", "--allow-empty", "-m", "base"]);
+    git(&repo, &["branch", "launch-base"]);
+    git(&repo, &["commit", "--allow-empty", "-m", "next"]);
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            linked.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    git(
+        &repo,
+        &["remote", "add", "origin", foreign.to_str().unwrap()],
+    );
+    git(
+        &repo,
+        &["update-ref", "refs/remotes/origin/main", "launch-base"],
+    );
+    git(
+        &repo,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    let stale = dir.path().canonicalize()?.join("stale");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "stale-checkout",
+            stale.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    std::fs::rename(&stale, dir.path().join("moved"))?;
+    std::os::unix::fs::symlink(foreign.canonicalize()?, &stale)?;
+    let mut options = HugglerOptions::new(dir.path().join("state"));
+    options.agent_tools = true;
+    options.agent_policy.workspace_start_from_origin = true;
+    options.agent_policy.workspace_base_ref = Some("main".into());
+    options.claude_agent.executable =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/peer-acp.py");
+    let rt = Huggler::open(options.clone()).await?;
+    let project = rt.open_project(&repo)?;
+    let caller = launch(&rt, &project, "caller", Provider::ClaudeAgent);
+    let linked_project = rt.open_project(&linked)?;
+    assert!(matches!(
+        rt.setup_workspace(&linked_project.id, Path::new("/usr/bin/false"), &[])
+            .await?,
+        workspace::SetupStatus::Failed(_)
+    ));
+    let blocked_run = rt
+        .send(
+            CommandId("setup-blocks".into()),
+            caller.clone(),
+            format!("workspace setup rejection {}", json!(linked)),
+        )?
+        .run_id
+        .unwrap();
+    completed(&rt, &caller, &blocked_run).await;
+    assert_eq!(rt.threads()?.len(), 1);
+    assert_eq!(
+        rt.setup_workspace(&linked_project.id, Path::new("/usr/bin/true"), &[])
+            .await?,
+        workspace::SetupStatus::Ready
+    );
+    let args = json!({"linked": linked, "foreign": foreign.canonicalize()?, "stale": stale});
+    let run = rt
+        .send(
+            CommandId("workspaces".into()),
+            caller.clone(),
+            format!("workspace tools {args}"),
+        )?
+        .run_id
+        .unwrap();
+    completed(&rt, &caller, &run).await;
+    let expected: Value = serde_json::from_str(&rt.read(&caller)?.messages.last().unwrap().text)?;
+    assert!(expected["baseCommit"].is_string());
+    let managed = ThreadId(expected["threadId"].as_str().unwrap().into());
+    assert!(rt.launched_in_worktree(&managed)?);
+    rt.close().await?;
+
+    git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    let rt = std::sync::Arc::new(Huggler::open(options).await?);
+    let run = rt
+        .send(
+            CommandId("retry-workspaces".into()),
+            caller.clone(),
+            "retry workspace tools".into(),
+        )?
+        .run_id
+        .unwrap();
+    completed(&rt, &caller, &run).await;
+    let replay: Value = serde_json::from_str(&rt.read(&caller)?.messages.last().unwrap().text)?;
+    assert_eq!(expected, replay);
+    let threads = rt.threads()?;
+    assert_eq!(threads.len(), 4);
+    let linked_thread = threads
+        .iter()
+        .find(|thread| thread.name == "Linked checkout")
+        .unwrap();
+    rt.delete_thread(&linked_thread.id)?;
+    assert!(
+        rt.inspect_orphaned_worktrees()?
+            .entries
+            .iter()
+            .all(|entry| entry.path != linked)
+    );
+    assert!(linked.is_dir());
+    // A local Git smudge filter pauses checkout creation while the host
+    // revokes the active run's grant.
+    let root = dir.path().canonicalize()?;
+    let started = root.join("git-started");
+    let release = root.join("git-release");
+    let filter = root.join("checkout-filter");
+    std::fs::write(
+        &filter,
+        r#"touch "$1"
+for iteration in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  test -f "$2" && break
+  sleep 0.1
+done
+cat
+"#,
+    )?;
+    std::fs::write(
+        repo.join(".gitattributes"),
+        "pause filter=fixture
+",
+    )?;
+    std::fs::write(
+        repo.join("pause"),
+        "fixture
+",
+    )?;
+    git(&repo, &["add", ".gitattributes", "pause"]);
+    git(&repo, &["commit", "-m", "Pause checkout fixture"]);
+    let command = format!(
+        "sh '{}' '{}' '{}'",
+        filter.display(),
+        started.display(),
+        release.display(),
+    );
+    git(&repo, &["config", "filter.fixture.smudge", &command]);
+    let revoked_run = rt
+        .send(
+            CommandId("revoke-worktree".into()),
+            caller.clone(),
+            "revoke workspace launch".into(),
+        )?
+        .run_id
+        .unwrap();
+    timeout(Duration::from_secs(3), async {
+        while !started.is_file() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Git should reach the checkout filter");
+    let host = rt.clone();
+    let revoke_thread = caller.clone();
+    let revoke_run = revoked_run.clone();
+    let revocation = timeout(
+        Duration::from_secs(1),
+        tokio::task::spawn_blocking(move || host.revoke_agent_tools(&revoke_thread, &revoke_run)),
+    )
+    .await;
+    std::fs::write(release, "")?;
+    assert!(
+        revocation
+            .expect("host revocation should not wait for Git")
+            .unwrap()?
+    );
+    completed(&rt, &caller, &revoked_run).await;
+    assert_eq!(rt.threads()?.len(), 3);
+    rt.close().await
+}

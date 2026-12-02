@@ -178,6 +178,91 @@ for line in sys.stdin:
         elif text.startswith("attachment display fixture"):
             assert "raw attachment fixture contents" in text
             finish("Attachment received")
+        elif text == "report checkout":
+            finish(json.dumps({"cwd": str(Path.cwd()), "status": call("worktree_status")}))
+        elif text.startswith("workspace setup rejection "):
+            linked = json.loads(text.removeprefix("workspace setup rejection "))
+            result = call("thread_launch", title="Linked checkout", clientRequestId="linked",
+                workspaceStrategy={"type": "existing_worktree", "worktreePath": linked},
+                prompt="report checkout")
+            assert result["code"] == "invalid" and "setup must succeed" in result["detail"], result
+            finish("Setup blocked the launch")
+        elif text == "revoke workspace launch":
+            result = call("thread_launch", title="Revoked worktree", clientRequestId="revoked",
+                workspaceStrategy={"type": "worktree", "baseRef": "main", "branch": "revoked-worktree"},
+                prompt="report checkout")
+            assert result["code"] == "forbidden", result
+            finish("Launch revoked before acceptance")
+        elif text.startswith("workspace tools "):
+            args = json.loads(text.removeprefix("workspace tools "))
+            assert {"project_read", "worktree_status", "worktree_list", "project_refs", "thread_launch"} <= {
+                tool["name"] for tool in tools}
+            project = call("project_read")
+            assert project["root"] == str(Path.cwd())
+            assert project["repositoryKind"] == "git"
+            assert project["defaultBranch"] == "main"
+            status = call("worktree_status")
+            assert status["checkoutKind"] == "root" and status["state"] == "available"
+            page = call("worktree_list", limit=1)
+            assert page["nextCursor"]
+            second = call("worktree_list", cursor=page["nextCursor"])
+            checkouts = page["worktrees"] + second["worktrees"]
+            assert len(checkouts) == 3 and any(entry["isCurrent"] for entry in checkouts)
+            stale, = [entry for entry in checkouts if entry["path"] == args["stale"]]
+            assert stale["prunable"] and stale["path"] != args["foreign"]
+            stale_ref, = call("project_refs", kind="local", query="stale-checkout")["refs"]
+            assert stale_ref["checkoutPath"] is None
+            linked, = [entry for entry in checkouts if not entry["isRoot"] and not entry["prunable"]]
+            assert linked["path"] == args["linked"] and linked["branch"] is None
+            assert call("worktree_list", cursor=page["nextCursor"], query="different")["code"] == "invalid"
+            refs = call("project_refs", kind="local", query="launch-base")["refs"]
+            assert [ref["name"] for ref in refs] == ["refs/heads/launch-base"]
+            remote_refs = call("project_refs", kind="remote")["refs"]
+            assert [ref["name"] for ref in remote_refs] == ["refs/remotes/origin/main"]
+            assert project["defaultRemote"] == "origin"
+            assert status["startFromOrigin"]
+            def start(key, title, strategy, **kw):
+                return call("thread_launch", title=title, workspaceStrategy=strategy,
+                            clientRequestId=key, **kw)
+            root = start("root", "Workspace root", {"type": "root"})
+            assert root["checkoutPath"] == str(Path.cwd()) and root["runId"] is None
+            assert root["sharedCheckout"]
+            linked = start("linked", "Linked checkout", {
+                "type": "existing_worktree", "worktreePath": args["linked"]}, prompt="report checkout")
+            assert "checkoutPath" in linked, linked
+            assert linked["checkoutPath"] == args["linked"] and linked["branch"] is None
+            for path in (args["foreign"], args["stale"]):
+                assert start("outside", "Outside", {"type": "existing_worktree",
+                             "worktreePath": path})["code"] == "forbidden"
+            assert start("bad", "Unsupported expression", {"type": "worktree",
+                         "baseRef": "main~1"})["code"] == "invalid"
+            assert start("wrong-instance", "Wrong instance", {"type": "root"},
+                         target={"providerInstanceId": "codex"})["code"] == "forbidden"
+            assert start("taken", "Existing branch", {
+                "type": "worktree", "baseRef": "launch-base",
+                "branch": "main"},
+                prompt="report checkout")["code"] == "invalid"
+            strategy = {"type": "worktree", "branch": "agent-checkout"}
+            def new_worktree():
+                return start("managed", "Managed checkout", strategy, prompt="report checkout")
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                calls = [pool.submit(new_worktree) for _ in range(2)]
+                managed, retry = [request.result() for request in calls]
+            assert managed == retry and managed["baseCommit"] == remote_refs[0]["commit"]
+            assert managed["branch"] == "agent-checkout" and managed["projectId"] == project["projectId"]
+            assert start("managed", "Different", strategy)["code"] == "conflict"
+            for launched in [linked, managed]:
+                target = {"threadId": launched["threadId"]}
+                assert call("thread_wait", **target, runId=launched["runId"], timeoutMs=4000)["status"] == "completed"
+                reply = json.loads(call("thread_read", **target)["messages"][0]["message"]["text"])
+                assert reply["cwd"] == launched["checkoutPath"]
+                assert reply["status"]["projectId"] == project["projectId"]
+            assert call("worktree_status")["checkoutPath"] == str(Path.cwd())
+            finish(json.dumps(managed))
+        elif text == "retry workspace tools":
+            finish(json.dumps(call("thread_launch", title="Managed checkout", clientRequestId="managed",
+                workspaceStrategy={"type": "worktree", "branch": "agent-checkout"},
+                prompt="report checkout")))
         elif text.startswith("manage conversations "):
             outside = text.removeprefix("manage conversations ")
             assert {"thread_read", "thread_search", "thread_wait", "thread_update"} <= {

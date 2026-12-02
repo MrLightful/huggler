@@ -19,6 +19,11 @@ When the host enables agent tools, supported providers receive a loopback Stream
 | `thread_search` | Search top-level conversations in the caller's project by title or saved message text. |
 | `thread_wait` | Observe a specific run or the latest run in a project conversation or owned child. Returns on completion, pending human input, or timeout. |
 | `thread_update` | Rename the caller's top-level conversation using the `titleRevision` from `thread_read` and a stable request key. |
+| `project_read` | Read the caller's project root and available Git defaults. |
+| `worktree_status` | Report the caller's bound checkout, branch, HEAD, and setup state. |
+| `worktree_list` | List Git-registered checkouts of the caller's project, including detached worktrees. |
+| `project_refs` | List local and locally known remote-tracking branches. |
+| `thread_launch` | Start an independent conversation in the project root, an existing worktree, or a new managed worktree. Reuse `clientRequestId` for retries. |
 | `thread_list` | List other threads in the caller’s project. |
 | `thread_send` | Send to an idle or busy peer, or create a follow-up task on an owned child after settlement. |
 | `thread_interrupt` | Interrupt a specific authorized run. Queued work can proceed. A settled target returns its status. |
@@ -27,6 +32,8 @@ When the host enables agent tools, supported providers receive a loopback Stream
 | `task_cancel` | Stop current and queued work in an owned child’s subtree. Completed results remain readable. |
 
 Use the tool schemas exposed by MCP for arguments. Fields such as `threadId`, `runId`, and `clientRequestId` are camelCase. Retain a stable `clientRequestId` for retries of the same write and use a new one for a new intent.
+
+The project and worktree tools require the `application` feature. `thread_launch` uses the caller's provider instance and denies launches from plan mode. Hosts can set `workspace_base_ref` and `workspace_start_from_origin` in `AgentPolicy`. Remote bases use locally known refs. Fetching and configured setup commands belong to the host's workspace workflow.
 
 ## Scope and policy
 

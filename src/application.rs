@@ -12,6 +12,10 @@ pub struct AgentPolicy {
     /// A host-managed ceiling applied both to discovery and invocation.
     pub allowed_tools: Option<BTreeSet<String>>,
     pub defer_tools: bool,
+    /// Host preference for agent-created worktrees when the caller omits a base.
+    pub workspace_base_ref: Option<String>,
+    /// Whether agent-created worktrees default to locally known remote-tracking refs.
+    pub workspace_start_from_origin: bool,
     /// Maximum seconds between request and consumption. None disables requests.
     pub secret_ttl_seconds: Option<u32>,
 }

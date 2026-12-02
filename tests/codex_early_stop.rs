@@ -131,6 +131,8 @@ async fn check_stop_and_resume(scenario: &str) -> Result<()> {
                      DROP TABLE archived_checkout;
                      DROP TABLE archive_request;
                      DROP TABLE thread_rename_receipt;
+                     DROP TABLE agent_workspace_launch;
+                     ALTER TABLE worktree DROP COLUMN attachment_only;
                      DROP TABLE build_cache_policy;
                      PRAGMA user_version=44;",
                 )?;

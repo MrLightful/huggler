@@ -26,6 +26,9 @@ use serde_json::json;
 use std::sync::Arc;
 use tokio::{net::TcpListener, sync::watch};
 
+#[cfg(feature = "application")]
+mod project_tools;
+
 fn bearer(headers: &HeaderMap) -> HostResult<&str> {
     headers
         .get(AUTHORIZATION)
@@ -822,11 +825,20 @@ pub(crate) fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
 }
 
+impl AgentServer {
+    fn all_tools() -> rmcp::handler::server::router::tool::ToolRouter<Self> {
+        let tools = Self::tool_router();
+        #[cfg(feature = "application")]
+        let tools = tools + Self::workspace_tool_router();
+        tools
+    }
+}
+
 pub(crate) fn catalog(output: &crate::AgentOutput) -> HostResult<ToolCatalog> {
     if !valid_name(&output.name) {
         return Err(Error::Invalid("invalid agent server name".into()));
     }
-    let router = AgentServer::tool_router();
+    let router = AgentServer::all_tools();
     for key in output.tools.keys() {
         if router.get(key).is_none() {
             return Err(Error::Invalid(format!("unknown orchestration tool {key}")));
@@ -940,7 +952,7 @@ impl ServerHandler for AgentServer {
                 .into());
         };
         request.name = key.clone().into();
-        Self::tool_router()
+        Self::all_tools()
             .call(rmcp::handler::server::tool::ToolCallContext::new(
                 self, request, context,
             ))

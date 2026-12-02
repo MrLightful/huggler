@@ -39,6 +39,13 @@ fn git_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
+pub(crate) fn is_checkout(path: &Path) -> bool {
+    git(path, &["rev-parse", "--show-toplevel"])
+        .ok()
+        .and_then(|root| Path::new(&root).canonicalize().ok())
+        .is_some_and(|root| root == path)
+}
+
 pub(crate) fn common_dir(cwd: &Path) -> Result<String> {
     git(
         cwd,
@@ -532,3 +539,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(feature = "application")]
+pub(crate) mod inventory;

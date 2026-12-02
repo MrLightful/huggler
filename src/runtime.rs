@@ -123,6 +123,8 @@ pub(crate) struct Shared {
     endpoint: Option<String>,
     handle: Handle,
     workers: Mutex<Option<JoinSet<()>>>,
+    #[cfg(feature = "application")]
+    agent_workspace_launches: Mutex<()>,
     db: Mutex<Option<Database>>,
     run_stops: Mutex<HashMap<RunId, watch::Sender<RunStop>>>,
     controls: Mutex<HashMap<(ThreadId, RunId), mpsc::UnboundedSender<Control>>>,
@@ -181,6 +183,60 @@ impl Shared {
             self.spawn(workers, thread, run);
         }
         Ok(value)
+    }
+
+    #[cfg(feature = "application")]
+    pub(crate) fn launch_agent_workspace(
+        self: &Arc<Self>,
+        token: &str,
+        input: crate::contracts::agent_commands::LaunchThread,
+    ) -> Result<serde_json::Value> {
+        use crate::{
+            contracts::agent_commands::WorkspaceStrategy, store::AgentWorkspaceLaunch,
+            workspace::WorktreeBranch,
+        };
+        // Serialize agent retries without holding the worker gate or SQLite
+        // mutex during checkout creation and branch setup.
+        let _launch = self.agent_workspace_launches.lock().unwrap();
+        let work = match self.schedule(|db| {
+            db.launch_agent_workspace(token, input.clone(), &self.agent_policy, false)
+        })? {
+            AgentWorkspaceLaunch::Accepted(result) => return Ok(result),
+            AgentWorkspaceLaunch::Prepare(work) => work,
+        };
+        let result = (|| {
+            let WorkspaceStrategy::Worktree { branch, .. } = &input.workspace_strategy else {
+                return Err(Error::Invalid("expected a managed worktree launch".into()));
+            };
+            let naming = branch.as_deref().map_or(
+                WorktreeBranch::FromTitle(input.title.trim()),
+                WorktreeBranch::Exact,
+            );
+            work.checkout.prepare()?;
+            crate::worktree::ensure_launch_branch(
+                std::path::Path::new(&work.checkout.path),
+                naming,
+                &work.branch,
+                |replacement| {
+                    self.access(|db| {
+                        db.caller(token)?;
+                        db.record_launch_branch(&work.command, replacement)
+                    })
+                },
+            )?;
+            match self
+                .schedule(|db| db.launch_agent_workspace(token, input, &self.agent_policy, true))?
+            {
+                AgentWorkspaceLaunch::Accepted(result) => Ok(result),
+                AgentWorkspaceLaunch::Prepare(_) => Err(Error::Invalid(
+                    "launch did not accept its prepared checkout".into(),
+                )),
+            }
+        })();
+        let release = self.access(|db| db.finish_agent_workspace_preparation(&work.project));
+        let accepted = result?;
+        release?;
+        Ok(accepted)
     }
 
     pub(crate) fn create_threads(
@@ -387,6 +443,20 @@ impl Shared {
                 self.access(|db| db.worktree_ready(&worktree.path))?;
             }
         }
+        if let Some((path, repository)) = self.access(|db| db.attached_checkout(thread))? {
+            tokio::task::spawn_blocking(move || {
+                if path.canonicalize().ok().as_deref() != Some(path.as_path())
+                    || !crate::worktree::is_checkout(&path)
+                    || PathBuf::from(crate::worktree::common_dir(&path)?).canonicalize()?
+                        != repository.canonicalize()?
+                {
+                    return Err(Error::CheckoutUnavailable(path));
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|error| Error::Worker(error.to_string()))??;
+        }
         let mut turn = self.access(|db| {
             let mut turn = db.claim(run)?;
             turn.sample_suggestion = self.prompt_suggestions
@@ -509,6 +579,8 @@ impl Huggler {
             output,
             tool_catalog,
             prompt_suggestions: options.prompt_suggestions,
+            #[cfg(feature = "application")]
+            agent_workspace_launches: Mutex::new(()),
             db: Mutex::new(Some(db)),
             decisions: Mutex::default(),
             run_stops: Mutex::default(),
@@ -1223,6 +1295,21 @@ impl Huggler {
             }
             #[cfg(feature = "application")]
             shared.services.lock().unwrap().clear();
+            #[cfg(feature = "application")]
+            {
+                let closing = shared.clone();
+                // An agent may still be preparing a reserved worktree outside
+                // the worker registry. Keep the database owner until Git exits.
+                if let Err(error) = tokio::task::spawn_blocking(move || {
+                    let _launch = closing.agent_workspace_launches.lock().unwrap();
+                    closing.db.lock().unwrap().take();
+                })
+                .await
+                {
+                    *shared.fault.lock().unwrap() = Some(error.to_string());
+                }
+            }
+            #[cfg(not(feature = "application"))]
             shared.db.lock().unwrap().take();
             closed.send_replace(true);
         });

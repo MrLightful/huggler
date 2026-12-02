@@ -226,11 +226,30 @@ fn reserve_allocation(tx: &Transaction, checkout: &Worktree) -> Result<ProjectId
     Ok(project)
 }
 
+pub(crate) struct WorktreePreparation {
+    pub project: ProjectId,
+    pub checkout: Worktree,
+    pub branch: String,
+    pub command: CommandId,
+}
+
+pub(super) enum WorktreeIntake {
+    Accepted(WorktreeLaunchReceipt, Vec<RunJob>),
+    Prepare(WorktreePreparation),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum WorktreeLaunchMode<'a> {
+    Host,
+    AgentReserve,
+    AgentAccept(&'a str),
+}
+
 impl Database {
     fn orphaned_worktrees(&self, terminals: &[PathBuf]) -> Result<Vec<ManagedCheckout>> {
         let mut worktrees = self.db.prepare(
             "SELECT w.path,w.common_dir,w.base_commit,NULL FROM worktree w
-             WHERE NOT EXISTS(SELECT 1 FROM thread t WHERE t.worktree_path=w.path)
+             WHERE w.attachment_only=0 AND NOT EXISTS(SELECT 1 FROM thread t WHERE t.worktree_path=w.path)
              AND NOT EXISTS(SELECT 1 FROM project p WHERE p.root=w.path)
              UNION ALL
              SELECT p.root,a.common_dir,a.base_commit,p.id
@@ -326,13 +345,21 @@ impl Database {
             .to_str()
             .ok_or_else(|| Error::Invalid("managed worktree path requires UTF-8".into()))?;
         if let Some(project) = &checkout.project
+            && tx
+                .prepare_cached("SELECT 1 FROM preparing_agent_workspace WHERE project=?")?
+                .exists([project])?
+        {
+            return Err(Error::Busy);
+        }
+        if let Some(project) = &checkout.project
             && !honor_launch
         {
             // Explicit release cancels an unaccepted launch. An expired launch
             // keeps its record so a stale retry cannot create another checkout.
             tx.execute(
                 "DELETE FROM workspace_launch WHERE project=?
-                 AND NOT EXISTS(SELECT 1 FROM receipt WHERE command_id=workspace_launch.command_id)",
+                 AND NOT EXISTS(SELECT 1 FROM receipt WHERE command_id=workspace_launch.command_id)
+                 AND NOT EXISTS(SELECT 1 FROM agent_workspace_launch WHERE command_id=workspace_launch.command_id)",
                 [project],
             )?;
         }
@@ -346,7 +373,7 @@ impl Database {
                 params![project, path, honor_launch],
             )?,
             None => tx.execute(
-                "DELETE FROM worktree WHERE path=?1
+                "DELETE FROM worktree WHERE path=?1 AND attachment_only=0
                  AND NOT EXISTS(SELECT 1 FROM thread WHERE worktree_path=?1)
                  AND NOT EXISTS(SELECT 1 FROM project WHERE root=?1)",
                 [path],
@@ -462,6 +489,17 @@ impl Database {
         &mut self,
         request: WorktreeLaunch<'_>,
     ) -> Result<(WorktreeLaunchReceipt, Vec<(ThreadId, RunId)>)> {
+        match self.launch_worktree_intake(request, WorktreeLaunchMode::Host)? {
+            WorktreeIntake::Accepted(receipt, jobs) => Ok((receipt, jobs)),
+            WorktreeIntake::Prepare(_) => unreachable!("host launch prepares its checkout inline"),
+        }
+    }
+
+    pub(super) fn launch_worktree_intake(
+        &mut self,
+        request: WorktreeLaunch<'_>,
+        mode: WorktreeLaunchMode<'_>,
+    ) -> Result<WorktreeIntake> {
         let WorktreeLaunch {
             command,
             thread,
@@ -528,7 +566,7 @@ impl Database {
                 [&command.0],
                 |row| row.get(0),
             )?;
-            return Ok((
+            return Ok(WorktreeIntake::Accepted(
                 WorktreeLaunchReceipt {
                     receipt,
                     checkout: path.into(),
@@ -600,6 +638,9 @@ impl Database {
                 branch,
             )
         } else {
+            if matches!(mode, WorktreeLaunchMode::AgentAccept(_)) {
+                return Err(Error::Invalid("launch reservation is missing".into()));
+            }
             let root = self.project_root(&source)?;
             let (common_dir, base_commit) = worktree::base_at(&root, revision)?;
             let branch_name = worktree::resolve_new_branch(&root, branch)?;
@@ -634,20 +675,59 @@ impl Database {
         };
         let path = PathBuf::from(&checkout.path);
         self.refresh_launch_reservation(&project)?;
-        checkout.prepare()?;
-        worktree::ensure_launch_branch(&path, branch, &branch_name, |replacement| {
-            self.db.execute(
-                "UPDATE workspace_launch SET branch=? WHERE command_id=?",
-                params![replacement, command.0],
-            )?;
-            Ok(())
-        })?;
+        match mode {
+            WorktreeLaunchMode::AgentReserve => {
+                self.db.execute(
+                    "INSERT INTO preparing_agent_workspace VALUES(?)",
+                    [&project.0],
+                )?;
+                return Ok(WorktreeIntake::Prepare(WorktreePreparation {
+                    project,
+                    checkout,
+                    branch: branch_name,
+                    command,
+                }));
+            }
+            WorktreeLaunchMode::Host => {
+                checkout.prepare()?;
+                worktree::ensure_launch_branch(&path, branch, &branch_name, |replacement| {
+                    self.record_launch_branch(&command, replacement)
+                })?;
+            }
+            WorktreeLaunchMode::AgentAccept(_) => {
+                if !worktree::is_checkout(&path)
+                    || worktree::common_dir(&path)? != checkout.common_dir
+                    || git(&path, &["branch", "--show-current"])? != branch_name
+                    || git(&path, &["rev-parse", "--verify", "HEAD"])? != checkout.base_commit
+                {
+                    return Err(Error::Invalid("prepared launch checkout changed".into()));
+                }
+            }
+        }
+        // Agent launches stay in the source project. Recheck the grant
+        // after preparing Git and before accepting the conversation.
+        let (thread_project, checkout_path) = if let WorktreeLaunchMode::AgentAccept(token) = mode {
+            let (_, _, caller_project) = self.caller(token)?;
+            if caller_project != source {
+                return Err(Error::Forbidden);
+            }
+            (
+                source,
+                Some(CheckoutBinding {
+                    path: &checkout.path,
+                    common_dir: &checkout.common_dir,
+                    base_commit: &checkout.base_commit,
+                }),
+            )
+        } else {
+            (project, None)
+        };
         let (receipt, work) = self.dispatch_with_intent(
             &Command {
                 id: command,
                 thread_id: thread,
                 action: Action::LaunchModelSelection {
-                    project,
+                    project: thread_project,
                     name,
                     instance,
                     model,
@@ -656,14 +736,34 @@ impl Database {
             },
             &intent,
             first,
+            checkout_path,
         )?;
-        Ok((
+        Ok(WorktreeIntake::Accepted(
             WorktreeLaunchReceipt {
                 receipt,
                 checkout: path,
             },
             work.start,
         ))
+    }
+
+    pub(crate) fn finish_agent_workspace_preparation(&self, project: &ProjectId) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM preparing_agent_workspace WHERE project=?",
+            [&project.0],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn record_launch_branch(&self, command: &CommandId, branch: &str) -> Result<()> {
+        if self.db.execute(
+            "UPDATE workspace_launch SET branch=? WHERE command_id=? AND project IS NOT NULL",
+            params![branch, command.0],
+        )? != 1
+        {
+            return Err(Error::Invalid("launch reservation is missing".into()));
+        }
+        Ok(())
     }
 
     pub(crate) fn has_pending_worktree_launch(&self, thread: &ThreadId) -> Result<bool> {
@@ -682,7 +782,9 @@ impl Database {
             .db
             .prepare(
                 "SELECT 1 FROM workspace_launch l JOIN receipt r USING(command_id)
-             JOIN thread t ON t.id=l.thread_id AND t.project=l.project WHERE t.id=?",
+             JOIN thread t ON t.id=l.thread_id
+             WHERE t.id=? AND l.project IS NOT NULL
+               AND (t.project=l.project OR t.worktree_path=l.path)",
             )?
             .exists([&thread.0])?)
     }

@@ -70,7 +70,7 @@ impl Database {
         let Some(checkout) = self
             .db
             .query_row(
-                "SELECT common_dir,base_commit FROM worktree WHERE path=?1 AND ready=1
+                "SELECT common_dir,base_commit FROM worktree WHERE path=?1 AND ready=1 AND attachment_only=0
              UNION ALL SELECT a.common_dir,a.base_commit FROM allocated_workspace a
              JOIN project p ON p.id=a.project WHERE p.root=?1
              AND coalesce(a.launch_until,0)<=unixepoch()",
@@ -199,7 +199,7 @@ pub(in crate::store) fn request_archive(
     }
     tx.execute(
         "INSERT INTO archive_request SELECT ?1,?2
-         WHERE EXISTS(SELECT 1 FROM worktree WHERE path=?1)
+         WHERE EXISTS(SELECT 1 FROM worktree WHERE path=?1 AND attachment_only=0)
             OR EXISTS(SELECT 1 FROM allocated_workspace a JOIN project p ON p.id=a.project WHERE p.root=?1)
          ON CONFLICT(path) DO UPDATE SET merged_tip=coalesce(excluded.merged_tip,merged_tip)",
         params![root, expected],

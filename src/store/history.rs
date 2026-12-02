@@ -133,6 +133,11 @@ impl Database {
         tx.execute("DELETE FROM run WHERE thread_id=?", [&thread.0])?;
         tx.execute("DELETE FROM remote_delivery WHERE run_id IS NULL AND grant_id NOT IN (SELECT id FROM remote_grant)", [])?;
         tx.execute("DELETE FROM thread WHERE id=?", [&thread.0])?;
+        tx.execute(
+            "DELETE FROM worktree WHERE attachment_only=1
+             AND NOT EXISTS(SELECT 1 FROM thread WHERE worktree_path=worktree.path)",
+            [],
+        )?;
         mark_conversation_changed(&tx, thread)?;
         tx.commit()?;
         for id in attachment_messages {

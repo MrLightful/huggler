@@ -16,7 +16,7 @@ pub(crate) struct Delegation {
     pub isolation: Isolation,
 }
 
-#[derive(Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ProviderTarget {
     #[schemars(with = "String")]
@@ -54,4 +54,40 @@ pub(crate) enum Isolation {
     #[default]
     Shared,
     Worktree,
+}
+
+#[cfg(feature = "application")]
+#[derive(Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(transparent)]
+pub(crate) struct WorkspaceLaunchRequestId(pub String);
+
+#[cfg(feature = "application")]
+#[derive(Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct LaunchThread {
+    pub title: String,
+    pub workspace_strategy: WorkspaceStrategy,
+    pub client_request_id: WorkspaceLaunchRequestId,
+    pub prompt: Option<String>,
+    pub target: Option<ProviderTarget>,
+}
+
+#[cfg(feature = "application")]
+#[derive(Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub(crate) enum WorkspaceStrategy {
+    Root,
+    ExistingWorktree {
+        worktree_path: std::path::PathBuf,
+    },
+    Worktree {
+        base_ref: Option<String>,
+        start_from_origin: Option<bool>,
+        branch: Option<String>,
+    },
 }
