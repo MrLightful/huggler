@@ -500,6 +500,7 @@ async fn host_presentation_reaches_provider_discovery_dispatch_and_peer_prompt()
         ("tool_search", "find"),
         ("thread_send", "deliver"),
         ("create_threads", "start_peer"),
+        ("thread_read", "read_conversation"),
     ];
     opts.agent_policy.allowed_tools = Some(aliases.map(|(key, _)| key.to_owned()).into());
     for (key, name) in aliases {
@@ -574,4 +575,71 @@ async fn ambiguous_and_unknown_tool_names_are_rejected_at_open() -> Result<()> {
         assert!(matches!(Huggler::open(opts).await, Err(Error::Invalid(_))));
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn conversation_tools_manage_top_level_and_owned_threads_over_mcp() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let repo = dir.path().join("repo");
+    let other = dir.path().join("other");
+    checkout(&repo);
+    checkout(&other);
+    let mut options = HugglerOptions::new(dir.path().join("state"));
+    options.agent_tools = true;
+    options.claude_agent.executable =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/peer-acp.py");
+    let rt = Huggler::open(options.clone()).await?;
+    let project = rt.open_project(&repo)?;
+    let other = rt.open_project(&other)?;
+    let outside = launch(&rt, &other, "private project marker", Provider::ClaudeAgent);
+    let caller = launch(&rt, &project, "caller", Provider::ClaudeAgent);
+    let attachment_run = rt
+        .dispatch(Command {
+            id: CommandId("attach".into()),
+            thread_id: caller.clone(),
+            action: Action::EnqueueAttachments {
+                text: "attachment display fixture".into(),
+                files: vec![TextAttachment {
+                    name: "inventory.txt".into(),
+                    content: "raw attachment fixture contents".into(),
+                }],
+            },
+        })?
+        .run_id
+        .unwrap();
+    completed(&rt, &caller, &attachment_run).await;
+    let run = rt
+        .send(
+            CommandId("manage".into()),
+            caller.clone(),
+            format!("manage conversations {outside}"),
+        )?
+        .run_id
+        .unwrap();
+    completed(&rt, &caller, &run).await;
+    assert!(
+        rt.read(&caller)?
+            .messages
+            .iter()
+            .any(|message| message.text == "Managed conversations")
+    );
+    rt.close().await?;
+    let reopened = Huggler::open(options).await?;
+    assert_eq!(
+        reopened.thread_title(&caller)?.as_str(),
+        "Conversation manager"
+    );
+    let inventory = reopened
+        .threads()?
+        .into_iter()
+        .find(|thread| thread.name == "Inventory review")
+        .unwrap();
+    assert!(
+        reopened
+            .read(&inventory.id)?
+            .messages
+            .iter()
+            .any(|message| message.text == "Received conversation payload")
+    );
+    reopened.close().await
 }

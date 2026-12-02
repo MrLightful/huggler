@@ -7,6 +7,7 @@ mod benchmarks;
 mod checkpoints;
 mod command_output;
 mod context;
+mod conversation_tools;
 #[cfg(test)]
 mod crash_tests;
 mod creation;
@@ -172,6 +173,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/046.sql"),
     include_str!("../migrations/047.sql"),
     include_str!("../migrations/048.sql"),
+    include_str!("../migrations/049.sql"),
 ];
 
 const RUN_FIELDS: &str = "id, ordinal, status, native_turn, error, queue_held, delivery_slot, usage_limit_reset_at, prompt_suggestion, started_at_ms";
@@ -231,6 +233,12 @@ fn event(tx: &Transaction<'_>, thread: &ThreadId, change: Change) -> Result<i64>
     ) {
         mark_conversation_changed(tx, thread)?;
     }
+    if matches!(change, Change::Launched) {
+        tx.execute(
+            "UPDATE thread_order SET title_revision=activity WHERE id=?",
+            [&thread.0],
+        )?;
+    }
     Ok(sequence)
 }
 
@@ -266,6 +274,25 @@ fn thread_title(db: &Connection, thread: &ThreadId) -> Result<crate::ThreadTitle
     })
     .optional()?
     .ok_or_else(|| Error::NotFound(thread.to_string()))
+}
+
+fn update_thread_title(tx: &Transaction<'_>, thread: &ThreadId, title: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE thread SET name=? WHERE id=?",
+        params![title, thread.0],
+    )?;
+    tx.execute(
+        "UPDATE thread_order SET title_revision=? WHERE id=?",
+        params![conversation_revision(tx)? + 1, thread.0],
+    )?;
+    event(
+        tx,
+        thread,
+        Change::TitleChanged {
+            title: title.into(),
+        },
+    )?;
+    Ok(())
 }
 
 fn run_event(tx: &Transaction<'_>, thread: &ThreadId, id: &RunId) -> Result<i64> {
@@ -1627,21 +1654,7 @@ impl Database {
         if current != *expected || current.name == title {
             return Ok(false);
         }
-        tx.execute(
-            "UPDATE thread SET name=? WHERE id=?",
-            params![title, thread.0],
-        )?;
-        tx.execute(
-            "UPDATE thread_order SET title_revision=? WHERE id=?",
-            params![conversation_revision(&tx)? + 1, thread.0],
-        )?;
-        event(
-            &tx,
-            thread,
-            Change::TitleChanged {
-                title: title.into(),
-            },
-        )?;
+        update_thread_title(&tx, thread, title)?;
         tx.commit()?;
         Ok(true)
     }

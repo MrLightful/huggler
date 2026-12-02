@@ -18,10 +18,16 @@ pub(super) fn register_search(db: &Connection) -> rusqlite::Result<()> {
             };
             let (haystack, lowercase_needle) = (bytes(0)?, bytes(1)?);
             // Match bytes so embedded NUL and non-ASCII bytes keep their literal meaning.
-            Ok(lowercase_needle.len() <= haystack.len()
-                && memchr::memmem::find(&haystack.to_ascii_lowercase(), lowercase_needle).is_some())
+            Ok(literal_match_offset(haystack, lowercase_needle).is_some())
         },
     )
+}
+
+pub(super) fn literal_match_offset(text: &[u8], lowercase_query: &[u8]) -> Option<usize> {
+    if lowercase_query.len() > text.len() {
+        return None;
+    }
+    memchr::memmem::find(&text.to_ascii_lowercase(), lowercase_query)
 }
 
 pub(super) fn message_row(r: &Row<'_>) -> rusqlite::Result<Message> {
@@ -414,17 +420,7 @@ impl Database {
             |r| Ok((r.get(0)?, r.get::<_, String>(1)?, r.get(2)?, r.get(3)?,
                 ModelOptions { effort: r.get(4)?, service_tier: r.get(5)? })),
         )?;
-        let latest_run = self
-            .db
-            .query_row(
-                &format!(
-                    "SELECT {RUN_FIELDS} FROM run WHERE thread_id=?
-                      ORDER BY coalesce(delivery_slot,ordinal) DESC LIMIT 1"
-                ),
-                [&thread.0],
-                run_row,
-            )
-            .optional()?;
+        let latest_run = self.latest_conversation_run(thread)?;
         let foreground_run = self
             .db
             .query_row(

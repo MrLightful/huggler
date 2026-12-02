@@ -49,6 +49,80 @@ async fn authenticate(
 #[derive(Clone)]
 struct AgentServer(Arc<Shared>);
 
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum ThreadView {
+    #[default]
+    Messages,
+    Activity,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ThreadReadCursor {
+    view: ThreadView,
+    thread: ThreadId,
+    history: Option<crate::HistoryCursor>,
+    sequence: i64,
+    activity_offset: Option<usize>,
+}
+
+fn thread_page_fits(page: &serde_json::Value) -> HostResult<bool> {
+    // RMCP also puts an escaped text copy in content. Leave room for the
+    // JSON-RPC envelope around the serialized tool result.
+    const MAX_PAGE_BYTES: usize = 64 * 1024 - 128;
+    Ok(serde_json::to_vec(&CallToolResult::structured(page.clone()))?.len() <= MAX_PAGE_BYTES)
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ThreadRead {
+    #[schemars(with = "Option<String>")]
+    thread_id: Option<ThreadId>,
+    #[serde(default)]
+    view: ThreadView,
+    cursor: Option<String>,
+    #[schemars(range(min = 1, max = 100))]
+    limit: Option<usize>,
+    #[schemars(with = "Option<String>")]
+    message_id: Option<crate::MessageId>,
+    text_offset: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ThreadSearch {
+    query: String,
+    #[schemars(range(min = 1, max = 50))]
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ThreadWait {
+    #[schemars(with = "String")]
+    thread_id: ThreadId,
+    #[schemars(with = "Option<String>")]
+    run_id: Option<crate::RunId>,
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum ThreadUpdateAction {
+    Rename,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ThreadUpdate {
+    action: ThreadUpdateAction,
+    #[schemars(with = "Option<String>")]
+    thread_id: Option<ThreadId>,
+    title: String,
+    expected_revision: i64,
+    client_request_id: String,
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PeerSend {
@@ -397,7 +471,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Create 1 to 20 independent peers in your project and checkout. Returns their thread IDs and initial run IDs in input order. Reuse clientRequestId with the same ordered entries to retry or to add a first prompt to an idle peer."
+        description = "Create 1 to 20 independent conversations in your project and checkout. Returns their thread IDs and initial run IDs in input order. Reuse clientRequestId with the same ordered entries to retry or to add a first prompt to an idle peer."
     )]
     fn create_threads(
         &self,
@@ -407,6 +481,306 @@ impl AgentServer {
         self.tool_result(bearer(&parts.headers).and_then(|token| {
             let threads = self.0.create_threads(token, input)?;
             Ok(json!({ "threads": threads }))
+        }))
+    }
+
+    #[tool(
+        description = "Read messages or activity in this conversation, a project peer, or a delegated child you own. Use nextCursor for older history. Read a message body with messageId and continue with nextTextOffset."
+    )]
+    fn thread_read(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(input): Parameters<ThreadRead>,
+    ) -> CallToolResult {
+        self.tool_result(self.0.access(|db| {
+            let (thread, _) =
+                db.conversation_tool_target(bearer(&parts.headers)?, input.thread_id.as_ref())?;
+            let title = db.thread_title(&thread)?;
+            let latest = db.latest_conversation_run(&thread)?;
+            let title_truncated = title.name.len() > 4096;
+            let display_title = if title_truncated {
+                crate::output::short_title(&title.name)
+            } else {
+                title.name
+            };
+            let mut result = json!({
+                "threadId": thread, "title": display_title, "titleRevision": title.revision,
+                "titleTruncated": title_truncated,
+                "latestRun": latest.map(|run| json!({"runId": run.id, "status": run.status})),
+            });
+            if let Some(message) = input.message_id {
+                if input.cursor.is_some()
+                    || input.limit.is_some()
+                    || input.view != ThreadView::Messages
+                {
+                    return Err(Error::Invalid(
+                        "messageId cannot be used with paging or activity".into(),
+                    ));
+                }
+                let text = db.read_message_body(&thread, &message)?;
+                let start = input.text_offset.unwrap_or_default();
+                if !text.is_char_boundary(start) {
+                    return Err(Error::Invalid(
+                        "textOffset is outside the message or splits a character".into(),
+                    ));
+                }
+                let mut end =
+                    text.floor_char_boundary(start.saturating_add(8 * 1024).min(text.len()));
+                result["messageId"] = json!(message);
+                loop {
+                    result["text"] = json!(&text[start..end]);
+                    result["nextTextOffset"] = json!((end < text.len()).then_some(end));
+                    if thread_page_fits(&result)? {
+                        return Ok::<_, Error>(result);
+                    }
+                    let smaller = text.floor_char_boundary(start + (end - start) / 2);
+                    if smaller == start {
+                        return Err(Error::Invalid(
+                            "message metadata exceeds the response limit".into(),
+                        ));
+                    }
+                    end = smaller;
+                }
+            }
+            if input.text_offset.is_some() {
+                return Err(Error::Invalid("textOffset requires messageId".into()));
+            }
+            let cursor: Option<ThreadReadCursor> = input
+                .cursor
+                .as_ref()
+                .map(|cursor| {
+                    serde_json::from_str(cursor)
+                        .map_err(|_| Error::Invalid("invalid history cursor".into()))
+                })
+                .transpose()?;
+            if cursor
+                .as_ref()
+                .is_some_and(|cursor| cursor.view != input.view || cursor.thread != thread)
+            {
+                return Err(Error::Invalid(
+                    "cursor belongs to a different thread or view".into(),
+                ));
+            }
+            let before = cursor.as_ref().and_then(|cursor| cursor.history.as_ref());
+            let activity_offset = cursor.as_ref().and_then(|cursor| cursor.activity_offset);
+            let offset = activity_offset.unwrap_or_default();
+            if activity_offset.is_some() && input.view != ThreadView::Activity {
+                return Err(Error::Invalid(
+                    "activity cursor requires the activity view".into(),
+                ));
+            }
+            let mut limit = if activity_offset.is_some() {
+                1
+            } else {
+                input.limit.unwrap_or(20).clamp(1, 100)
+            };
+            loop {
+                let mut history = db.history(&thread, before, "", limit)?;
+                if cursor
+                    .as_ref()
+                    .is_some_and(|cursor| cursor.sequence != history.sequence)
+                {
+                    return Err(Error::HistoryChanged);
+                }
+                history.messages.reverse();
+                let activity = if input.view == ThreadView::Activity {
+                    Some(db.conversation_page_activity(&thread, &history.messages)?)
+                } else {
+                    None
+                };
+                for message in &mut history.messages {
+                    if let Some(files) = &message.files {
+                        message.message.text.clone_from(&files.caption);
+                        message.truncated = files.truncated;
+                    }
+                }
+                let older = history
+                    .older
+                    .as_ref()
+                    .map(|history| {
+                        serde_json::to_string(&ThreadReadCursor {
+                            view: input.view,
+                            thread: thread.clone(),
+                            history: Some(history.clone()),
+                            sequence: history.sequence,
+                            activity_offset: None,
+                        })
+                    })
+                    .transpose()?;
+                result["nextCursor"] = json!(older);
+                result["messages"] = json!(history.messages);
+                if activity_offset.is_none() {
+                    if let Some(activity) = &activity {
+                        result["activity"] = json!(activity);
+                    }
+                    if thread_page_fits(&result)? {
+                        return Ok(result);
+                    }
+                }
+                if limit > 1 {
+                    limit /= 2;
+                    continue;
+                }
+                // A one-message page can still exceed the budget because its
+                // run has many activity items. Continue that run before
+                // advancing to the preceding message.
+                if activity_offset.is_some() {
+                    result["messages"] = json!([]);
+                } else if let Some(message) = history.messages.first_mut() {
+                    message
+                        .message
+                        .text
+                        .truncate(message.message.text.floor_char_boundary(1024));
+                    if let Some(files) = &mut message.files {
+                        files
+                            .caption
+                            .truncate(files.caption.floor_char_boundary(1024));
+                        files.truncated = true;
+                    }
+                    message.truncated = true;
+                    result["messages"] = json!(history.messages);
+                }
+                if let Some(mut run) = activity.and_then(|runs| runs.into_iter().next()) {
+                    if activity_offset.is_some() && offset >= run.items.len() {
+                        return Err(Error::Invalid("unknown activity cursor".into()));
+                    }
+                    let items = std::mem::take(&mut run.items);
+                    let mut end = items.len();
+                    loop {
+                        run.items = items[offset..end].to_vec();
+                        result["activity"] = json!([run]);
+                        result["nextCursor"] = if end < items.len() {
+                            json!(serde_json::to_string(&ThreadReadCursor {
+                                view: input.view,
+                                thread: thread.clone(),
+                                history: before.cloned(),
+                                sequence: history.sequence,
+                                activity_offset: Some(end),
+                            })?)
+                        } else {
+                            json!(older)
+                        };
+                        if thread_page_fits(&result)? {
+                            return Ok(result);
+                        }
+                        if end == offset || (activity_offset.is_some() && end == offset + 1) {
+                            break;
+                        }
+                        end = offset + (end - offset) / 2;
+                    }
+                } else if activity_offset.is_none() && thread_page_fits(&result)? {
+                    return Ok(result);
+                }
+                return Err(Error::Invalid(
+                    "history metadata exceeds the response limit".into(),
+                ));
+            }
+        }))
+    }
+
+    #[tool(
+        description = "Find top-level conversations by title or saved message text in your project."
+    )]
+    fn thread_search(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(input): Parameters<ThreadSearch>,
+    ) -> CallToolResult {
+        self.tool_result(self.0.access(|db| {
+            let query = &input.query;
+            if query.trim().is_empty() {
+                return Err(Error::Invalid(
+                    "query must contain a non-whitespace character".into(),
+                ));
+            }
+            let matches = db.search_conversations(
+                bearer(&parts.headers)?,
+                query,
+                input.limit.unwrap_or(20).clamp(1, 50),
+            )?;
+            Ok(json!({"matches": matches}))
+        }))
+    }
+
+    #[tool(
+        description = "Wait for a run in a project conversation or a delegated child you own. Omit runId to observe the latest run. Returns when the run finishes, needs human input, or times out."
+    )]
+    async fn thread_wait(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(input): Parameters<ThreadWait>,
+    ) -> CallToolResult {
+        let result = async {
+            let token = bearer(&parts.headers)?;
+            let thread = input.thread_id;
+            let mut changed = self.0.subscribe_changes();
+            let timeout = std::time::Duration::from_millis(input.timeout_ms.unwrap_or(30_000).min(45_000));
+            let deadline = tokio::time::Instant::now() + timeout;
+            let mut run_id = input.run_id;
+            loop {
+                let (run, needs_input) = self.0.access(|db| {
+                    let (_, caller_run) = db.conversation_tool_target(token, Some(&thread))?;
+                    let run = match &run_id {
+                        Some(id) => Some(db.find_run(&thread, id)?),
+                        None => db.latest_conversation_run(&thread)?,
+                    };
+                    let Some(run) = run else { return Ok((None, false)); };
+                    if run.id == caller_run {
+                        return Err(Error::Invalid("cannot wait on the calling run".into()));
+                    }
+                    let needs_input = !run.status.terminal()
+                        && db.conversation_run_needs_input(&run.id)?;
+                    Ok((Some(run), needs_input))
+                })?;
+                let Some(run) = run else {
+                    return Ok(json!({"threadId": thread, "outcome": "idle", "runId": null, "status": null}));
+                };
+                let outcome = if run.status.terminal() {
+                    Some("terminal")
+                } else if needs_input {
+                    Some("needs_input")
+                } else if tokio::time::Instant::now() >= deadline {
+                    Some("timed_out")
+                } else {
+                    None
+                };
+                if let Some(outcome) = outcome {
+                    return Ok(json!({
+                        "threadId": thread, "runId": run.id, "status": run.status, "outcome": outcome,
+                    }));
+                }
+                run_id = Some(run.id);
+                if let Ok(change) = tokio::time::timeout_at(deadline, changed.changed()).await {
+                    change.map_err(|_| Error::Closed)?;
+                }
+            }
+        }.await;
+        self.tool_result(result)
+    }
+
+    #[tool(
+        description = "Rename your current top-level conversation. Read its titleRevision first and reuse clientRequestId when retrying."
+    )]
+    fn thread_update(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(input): Parameters<ThreadUpdate>,
+    ) -> CallToolResult {
+        let ThreadUpdateAction::Rename = input.action;
+        let result = self.0.access(|db| {
+            db.rename_conversation(
+                bearer(&parts.headers)?,
+                input.thread_id.as_ref(),
+                input.title.trim(),
+                input.expected_revision,
+                &input.client_request_id,
+            )
+        });
+        self.tool_result(result.map(|(title, changed)| {
+            if changed {
+                self.0.notify_changed();
+            }
+            json!({"threadId": title.thread, "title": title.name, "titleRevision": title.revision})
         }))
     }
 

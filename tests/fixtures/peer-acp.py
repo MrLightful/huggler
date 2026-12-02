@@ -107,7 +107,11 @@ for line in sys.stdin:
                 assert {t["name"] for t in tools} == {"find", "capabilities"}
                 available = call("capabilities")
                 assert available["deferred"] and set(available["tools"]) == {
-                    "find", "capabilities", "start_peer", "deliver"}
+                    "find", "capabilities", "start_peer", "deliver", "read_conversation"}
+                assert call("read_conversation") == {"failure": "denied"}
+                assert call("thread_search", query="author") == {"failure": "denied"}
+                assert call("find", query="read_conversation")["tools"][0]["name"] == "read_conversation"
+                assert call("read_conversation")["threadId"] == "author"
                 assert call("deliver") == {"failure": "denied"}
                 assert call("find", query="task_cancel")["tools"] == []
                 entry, = call("find", query="deliver")["tools"]
@@ -171,6 +175,94 @@ for line in sys.stdin:
             original = tracked.read_text()
             tracked.write_text(text.removeprefix("edit tracked "))
             finish(original)
+        elif text.startswith("attachment display fixture"):
+            assert "raw attachment fixture contents" in text
+            finish("Attachment received")
+        elif text.startswith("manage conversations "):
+            outside = text.removeprefix("manage conversations ")
+            assert {"thread_read", "thread_search", "thread_wait", "thread_update"} <= {
+                t["name"] for t in tools}
+            assert call("thread_read", threadId=outside)["code"] == "forbidden"
+            assert call("thread_wait", threadId=outside)["code"] == "forbidden"
+            assert all(hit["threadId"] != outside
+                       for hit in call("thread_search", query="private project marker")["matches"])
+            assert call("thread_search", query=" ")["code"] == "invalid"
+            initial = call("thread_read")
+            own = initial["threadId"]
+            attached, = [item for item in initial["messages"] if "files" in item]
+            assert attached["files"]["names"] == ["inventory.txt"]
+            assert attached["message"]["text"] == "attachment display fixture"
+            assert call("thread_read", messageId=attached["message"]["id"])["text"] == "attachment display fixture"
+            assert call("thread_search", query="raw attachment fixture contents")["matches"] == []
+            assert call("thread_wait", threadId=own)["code"] == "invalid"
+            rename = dict(action="rename", title="Conversation manager",
+                          expectedRevision=initial["titleRevision"], clientRequestId="rename-1")
+            renamed = call("thread_update", **rename)
+            assert renamed["titleRevision"] > initial["titleRevision"]
+            assert call("thread_update", **rename) == renamed
+            assert call("thread_update", **{**rename, "title": "Other title"})["code"] == "conflict"
+            assert call("thread_update", **{**rename, "clientRequestId": "stale"})["code"] == "conflict"
+            peers = call("create_threads", clientRequestId="management-peers", threads=[
+                {"title": "Inventory review", "prompt": "conversation payload"},
+                {"title": "Idle review"},
+                {"title": "Held review", "prompt": "held review"},
+            ])["threads"]
+            peer, idle, held = peers
+            target = {"threadId": peer["threadId"]}
+            assert call("thread_wait", threadId=idle["threadId"])["outcome"] == "idle"
+            held_target = {"threadId": held["threadId"]}
+            assert call("thread_wait", **held_target, timeoutMs=4000)["outcome"] == "needs_input"
+            queued = deliver(held["threadId"], "queue-behind-held", "queued follow-up")
+            assert call("thread_wait", **held_target, runId=queued["runId"], timeoutMs=0)["outcome"] == "timed_out"
+            assert call("thread_wait", **held_target, runId=held["runId"])["outcome"] == "needs_input"
+            assert call("thread_update", threadId=idle["threadId"], **rename)["code"] == "forbidden"
+            assert call("thread_wait", **target, runId=peer["runId"], timeoutMs=4000)["status"] == "completed"
+            hit, = call("thread_search", query="INVENTORY")["matches"]
+            assert hit == {**target, "title": "Inventory review", "source": "title"}
+            assert call("thread_search", query=" INVENTORY ")["matches"] == []
+            assert call("thread_search", query="review")["matches"][0]["threadId"] == held["threadId"]
+            assert any(hit["threadId"] == peer["threadId"] and hit["source"] != "title"
+                       for hit in call("thread_search", query="conversation payload")["matches"])
+            latest = call("thread_read", **target, limit=1)
+            message = latest["messages"][0]["message"]
+            assert message["role"] == "assistant"
+            assert call("thread_read", **target, messageId=message["id"])["text"] == "Received conversation payload"
+            assert call("thread_read", messageId=message["id"])["code"] == "not_found"
+            assert call("thread_read", **target, cursor=latest["nextCursor"], view="activity")["code"] == "invalid"
+            older = call("thread_read", **target, cursor=latest["nextCursor"])
+            assert older["messages"][0]["message"]["role"] == "user"
+            assert call("thread_read", **target, view="activity")["activity"][0]["run_id"] == peer["runId"]
+            long_text = "🧪" * 2300
+            new = deliver(peer["threadId"], "long-payload", long_text)
+            assert call("thread_wait", **target, runId=new["runId"], timeoutMs=4000)["outcome"] == "terminal"
+            assert call("thread_read", **target, cursor=latest["nextCursor"])["code"] == "history_changed"
+            item = call("thread_read", **target, limit=1)["messages"][0]
+            assert item["truncated"]
+            message_id = item["message"]["id"]
+            body = call("thread_read", **target, messageId=message_id)
+            assert body["nextTextOffset"] <= 8192
+            tail = call("thread_read", **target, messageId=message_id, textOffset=body["nextTextOffset"])
+            assert body["text"] + tail["text"] == "Received " + long_text
+            assert call("thread_read", **target, messageId=message_id, textOffset=10)["code"] == "invalid"
+            seen = []
+            cursor = None
+            for _ in range(10):
+                result = mcp("tools/call", {"name": "thread_read", "arguments": {
+                    **target, "view": "activity", "limit": 1, "cursor": cursor}})
+                assert len(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()) <= 65536
+                page = result["result"]["structuredContent"]
+                seen.extend(item["id"] for run in page["activity"] for item in run["items"])
+                cursor = page["nextCursor"]
+                if cursor is None:
+                    break
+            assert seen == [f"big-{i}" for i in reversed(range(64))] + ["inventory"], seen
+            child = delegate("immediate review", "management-child")
+            child_target = {"threadId": child["childThreadId"]}
+            assert call("thread_wait", **child_target, timeoutMs=4000)["outcome"] == "terminal"
+            assert call("thread_read", **child_target)["messages"]
+            assert all(hit["threadId"] != child["childThreadId"]
+                       for hit in call("thread_search", query="Reviewer")["matches"])
+            finish("Managed conversations")
         elif text.startswith("create peers "):
             assert "create_threads" in {t["name"] for t in tools}
             args = json.loads(text.removeprefix("create peers "))
@@ -309,13 +401,26 @@ for line in sys.stdin:
         elif text.startswith("Peer message from Huggler "):
             attribution, message = text.split("\n\n", 1)
             sender = json.loads(attribution.removeprefix("Peer message from Huggler "))["thread_id"]
-            if message == "read batch marker":
+            if message == "conversation payload":
+                emit(method="session/update", params={"sessionId": session, "update": {
+                    "sessionUpdate": "tool_call", "toolCallId": "inventory",
+                    "title": "Read inventory", "kind": "read", "status": "completed"
+                }})
+                finish("Received " + message)
+            elif message.startswith("🧪"):
+                for i in range(64):
+                    emit(method="session/update", params={"sessionId": session, "update": {
+                        "sessionUpdate": "tool_call", "toolCallId": f"big-{i}",
+                        "title": '"' * 512, "kind": "read", "status": "completed"
+                    }})
+                finish("Received " + message)
+            elif message == "read batch marker":
                 finish(Path("batch-marker").read_text())
             elif message.startswith("nested "):
                 label = message.split()[-1]
                 delegate("report " + label, label)
                 hold()
-            elif message in ("interrupt this review", "second review"):
+            elif message in ("interrupt this review", "second review", "held review"):
                 hold()
             elif message.startswith("Review 2+2."):
                 approve_mcp("thread_send")
@@ -340,7 +445,7 @@ for line in sys.stdin:
         if text.startswith("Peer message from Huggler "):
             if message == "interrupt this review":
                 emit(id=prompt_id, result={"stopReason": "cancelled"})
-            elif message == "second review":
+            elif message in ("second review", "held review"):
                 finish("Second finding")
             elif message.startswith("nested "):
                 finish("Waiting for nested review")

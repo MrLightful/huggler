@@ -994,6 +994,9 @@ pub enum Error {
         original_thread: ThreadId,
         requested_thread: ThreadId,
     },
+    #[error("conversation rename conflict: {0}")]
+    #[serde(rename = "conflict")]
+    RenameConflict(String),
     #[error("event cursor expired; read a fresh snapshot")]
     CursorExpired,
     #[error("history changed; restart paging from the newest page")]

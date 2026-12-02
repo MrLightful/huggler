@@ -15,6 +15,10 @@ When the host enables agent tools, supported providers receive a loopback Stream
 | `request_secret` | Request a secret from the host. Poll with the same key and label to receive the decision and any one-use reference. Requires `secret_ttl_seconds`. |
 | `pending_request` | List, read, or answer eligible provider questions. Answers use the supplied question IDs. |
 | `create_threads` | Create 1–20 independent peers in the caller’s project and checkout. Retry with the same key and ordered entries. |
+| `thread_read` | Page through messages or activity in the current conversation, a project peer, or an owned delegated child. Use `nextCursor` for older history and `nextTextOffset` to continue reading a message body. |
+| `thread_search` | Search top-level conversations in the caller's project by title or saved message text. |
+| `thread_wait` | Observe a specific run or the latest run in a project conversation or owned child. Returns on completion, pending human input, or timeout. |
+| `thread_update` | Rename the caller's top-level conversation using the `titleRevision` from `thread_read` and a stable request key. |
 | `thread_list` | List other threads in the caller’s project. |
 | `thread_send` | Send to an idle or busy peer, or create a follow-up task on an owned child after settlement. |
 | `thread_interrupt` | Interrupt a specific authorized run. Queued work can proceed. A settled target returns its status. |

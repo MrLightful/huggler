@@ -154,6 +154,14 @@ impl Shared {
         f(db.as_mut().ok_or(Error::Closed)?)
     }
 
+    pub(crate) fn subscribe_changes(&self) -> watch::Receiver<()> {
+        self.changed.subscribe()
+    }
+
+    pub(crate) fn notify_changed(&self) {
+        self.changed.send_replace(());
+    }
+
     // Hold the intake gate through commit and worker registration. Shutdown
     // takes this same gate before taking ownership of all registered workers.
     pub(crate) fn schedule<T, Jobs: IntoIterator<Item = RunJob>>(
