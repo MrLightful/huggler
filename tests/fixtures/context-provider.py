@@ -69,6 +69,16 @@ for line in sys.stdin:
             "supportedReasoningEfforts": [{"reasoningEffort": "medium"}, {"reasoningEffort": "high"}],
             **({"serviceTiers": [{"id": "priority", "name": "Fast"}]} if model == "fixture-deep" else {}),
         } for model in models]}
+    elif method == "account/rateLimits/read" and not acp:
+        assert params is None
+        snapshot = Path("account-rate-limits.json")
+        if not snapshot.exists():
+            emit(id=frame["id"], error={"code": -32601, "message": "Unsupported method"})
+            continue
+        result = json.loads(snapshot.read_text())
+        if "error" in result:
+            emit(id=frame["id"], error=result["error"])
+            continue
     elif method == "config/read" and params.get("includeLayers"):
         assert params == {"includeLayers": True}
         path = Path("mcp-settings-fixture.json")

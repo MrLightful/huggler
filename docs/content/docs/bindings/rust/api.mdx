@@ -58,6 +58,24 @@ This places the database and its owner lock, `history.db.runtime.lock`, under `s
 
 `RunStatus::terminal()` covers `Completed`, `Failed`, and `Interrupted`. In a `Receipt`, `message_id` and `run_id` are optional. `event_sequences` lists the event positions committed by the command. In a `Thread`, use `provider_instance` and `worktree_path` to identify where subsequent work runs.
 
+## Provider usage and limits
+
+`provider_usage()` returns the input and output token totals that providers reported for Huggler runs, grouped by provider instance ID. It includes archived instance IDs.
+
+`read_provider_usage_limits(instance_id, cwd).await` fetches current quotas for the selected instance and working directory without submitting a prompt.
+
+```rust
+if let Some(report) = huggler.read_provider_usage_limits("codex", checkout).await? {
+    for bucket in report.buckets {
+        for window in bucket.windows {
+            println!("{} / {}: {}% used", bucket.id, window.id, window.used_percent);
+        }
+    }
+}
+```
+
+A window can provide a duration in minutes, a reset time in Unix milliseconds, and an explicit limit flag. The call returns `None` when quota retrieval is unavailable and returns an error when the provider request fails. The host decides when to refresh. See [Provider transports](/reference/providers/#usage-and-limits) for supported versions.
+
 ## Customize provider and agent presentation
 
 Override `options.output` only when you need to customize what providers and agents see.

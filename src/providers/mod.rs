@@ -6,6 +6,7 @@ pub(crate) mod pi;
 pub mod probe;
 pub mod registry;
 mod rpc;
+pub(crate) mod usage_limits;
 use crate::{
     NativeThreadId, NativeTurnId, Provider, ProviderInstanceId, RequestId, Result, UserAnswers,
 };

@@ -43,6 +43,8 @@ id!(NativeThreadId);
 id!(NativeTurnId);
 id!(ProviderInstanceId);
 id!(GitCommit);
+id!(UsageLimitBucketId);
+id!(UsageLimitWindowId);
 
 impl ProviderInstanceId {
     pub fn as_str(&self) -> &str {

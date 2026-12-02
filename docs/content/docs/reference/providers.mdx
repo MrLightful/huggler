@@ -30,6 +30,14 @@ The [original qualification report](https://github.com/MrLightful/huggler/blob/e
 - **OpenCode.** Managed mode starts a server and can register run-scoped MCP. For external mode, configure a numeric loopback HTTP origin and, if needed, the name of the environment variable holding its password. External mode leaves MCP configuration and process lifetime with the host. Use one writer per native session. On 2.x, a disconnect between actual and observed inbox delivery can leave the prompt running on an external server.
 - **Pi.** For agent tools, configure the absolute path to the separate [Huggler extension](https://github.com/MrLightful/huggler/tree/main/adapters/pi). It runs inside Pi’s runtime. Pi cancels interactive extension dialogs.
 - **Muse.** Use the provider’s MSP server configuration. An unsupported interactive request fails the turn.
-- **Usage.** The runtime aggregates reported input and output tokens for application runs, grouped by provider instance. Providers that omit usage contribute no report.
+## Usage and limits
+
+| Driver | Transport and verification | Account or workspace quota operation |
+| --- | --- | --- |
+| `codex` | App-server JSON-RPC over stdio. Verified with authenticated Codex CLI 0.172.0 and scripted legacy and multi-bucket replies. | Native `account/rateLimits/read` returns usage windows, plan information, spend controls, credits, and the available reset-credit count when provided. |
+| `opencode` 2.x | HTTP. Verified with the 2.0.18 fixture server in managed and external modes. | Native `GET /api/experimental/usage/limits` returns OpenCode Go windows and Console spend budgets scoped to the selected workspace, with shared or individual scope and model coverage. |
+| `opencode` 1.x and other adapters | See the driver matrix. | On-demand quota retrieval is unavailable. |
+
+Applications can retrieve recorded token totals for all adapters that report turn usage. These totals cover Huggler runs and are available independently of account quota support.
 
 See [Configure providers](/guides/configure-providers/) for the registration and launch workflow.
