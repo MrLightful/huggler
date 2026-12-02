@@ -1,4 +1,6 @@
 //! Caller-scoped thread creation and delegation commands shared by the runtime and store.
+#[cfg(feature = "application")]
+use super::ProjectId;
 use super::{ProviderInstanceId, RunId, ThreadId};
 use rmcp::schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
@@ -65,6 +67,9 @@ pub(crate) struct WorkspaceLaunchRequestId(pub String);
 #[derive(Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct LaunchThread {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<String>")]
+    pub project_id: Option<ProjectId>,
     pub title: String,
     pub workspace_strategy: WorkspaceStrategy,
     pub client_request_id: WorkspaceLaunchRequestId,

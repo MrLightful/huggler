@@ -3,6 +3,7 @@ use super::{
     *,
 };
 use crate::{
+    application::AgentProjectAccess,
     contracts::agent_commands::{LaunchThread, WorkspaceStrategy},
     workspace::{FirstMessage, WorktreeBranch, WorktreeLaunch},
     worktree::inventory::{self, Checkout},
@@ -18,6 +19,7 @@ pub(crate) struct ProjectToolScope {
     pub archived: bool,
     pub managed: bool,
     pub setup_state: Option<String>,
+    pub is_caller_project: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -36,8 +38,127 @@ pub(crate) enum AgentWorkspaceLaunch {
 }
 
 impl Database {
-    pub(crate) fn project_tool_scope(&self, token: &str) -> Result<ProjectToolScope> {
-        let (thread, _, project) = self.caller(token)?;
+    pub(crate) fn set_agent_project_access(
+        &self,
+        run: &RunId,
+        project: &ProjectId,
+        access: Option<&AgentProjectAccess>,
+    ) -> Result<()> {
+        if let Some(access) = access {
+            self.db.execute(
+                "INSERT INTO agent_project_access VALUES(?1,?2,?3,?4,?5,?6)
+                 ON CONFLICT(run_id,project_id) DO UPDATE SET title=excluded.title,
+                    can_launch=excluded.can_launch,base_ref=excluded.base_ref,
+                    start_from_origin=excluded.start_from_origin",
+                params![
+                    run.0,
+                    project.0,
+                    access.title,
+                    access.can_launch,
+                    access.workspace_base_ref,
+                    access.workspace_start_from_origin
+                ],
+            )?;
+        } else {
+            self.db.execute(
+                "DELETE FROM agent_project_access WHERE run_id=? AND project_id=?",
+                params![run.0, project.0],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn revoke_agent_launch_follow(
+        &self,
+        source: &ThreadId,
+        launched: &ThreadId,
+    ) -> Result<bool> {
+        Ok(self.db.execute(
+            "UPDATE agent_workspace_launch SET follow_revoked=1
+             WHERE caller_thread=?1 AND thread_id=?2 AND follow_revoked=0",
+            params![source.0, launched.0],
+        )? != 0)
+    }
+
+    pub(crate) fn agent_projects(&self, token: &str) -> Result<(ProjectId, Vec<(String, Value)>)> {
+        let (_, run, current) = self.caller(token)?;
+        let mut stmt = self.db.prepare(
+            "SELECT p.id,p.root,a.title,a.can_launch FROM project p
+             LEFT JOIN agent_project_access a ON a.project_id=p.id AND a.run_id=?1
+             WHERE p.id=?2 OR a.project_id IS NOT NULL",
+        )?;
+        let entries = stmt
+            .query_map(params![run.0, current.0], |row| {
+                let id: String = row.get(0)?;
+                let root: String = row.get(1)?;
+                let title: Option<String> = row.get(2)?;
+                let title = title.unwrap_or_else(|| {
+                    Path::new(&root)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or(&root)
+                        .to_owned()
+                });
+                let can_launch = id == current.0 || row.get::<_, Option<bool>>(3)?.unwrap_or(false);
+                Ok((
+                    id.clone(),
+                    json!({"projectId": id, "title": title, "canLaunch": can_launch}),
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((current, entries))
+    }
+
+    pub(crate) fn agent_project_access(
+        &self,
+        token: &str,
+        project: &ProjectId,
+        launch: bool,
+    ) -> Result<Option<AgentProjectAccess>> {
+        let (_, run, current) = self.caller(token)?;
+        if current == *project {
+            return Ok(None);
+        }
+        self.db
+            .query_row(
+                "SELECT title,can_launch,base_ref,start_from_origin FROM agent_project_access
+             WHERE run_id=?1 AND project_id=?2 AND (?3=0 OR can_launch=1)",
+                params![run.0, project.0, launch],
+                |row| {
+                    Ok(AgentProjectAccess {
+                        title: row.get(0)?,
+                        can_launch: row.get(1)?,
+                        workspace_base_ref: row.get(2)?,
+                        workspace_start_from_origin: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?
+            .map(Some)
+            .ok_or(Error::Forbidden)
+    }
+
+    pub(crate) fn project_tool_scope(
+        &self,
+        token: &str,
+        target: Option<&ProjectId>,
+    ) -> Result<ProjectToolScope> {
+        let (thread, _, current) = self.caller(token)?;
+        let project = target.cloned().unwrap_or_else(|| current.clone());
+        if project != current {
+            self.agent_project_access(token, &project, false)?;
+            let root = self.project_root(&project)?;
+            return Ok(ProjectToolScope {
+                project,
+                thread,
+                checkout: root.clone(),
+                root,
+                archived: false,
+                managed: false,
+                setup_state: None,
+                is_caller_project: false,
+            });
+        }
         let (root, checkout): (String, String) = self.db.query_row(
             "SELECT p.root,coalesce(t.worktree_path,p.root)
              FROM thread t JOIN project p ON p.id=t.project WHERE t.id=?",
@@ -63,6 +184,7 @@ impl Database {
             archived,
             managed,
             setup_state,
+            is_caller_project: true,
         })
     }
 
@@ -82,7 +204,12 @@ impl Database {
         policy: &crate::application::AgentPolicy,
         prepared: bool,
     ) -> Result<(AgentWorkspaceLaunch, Vec<RunJob>)> {
-        let (caller, caller_run, project) = self.caller(token)?;
+        let (caller, caller_run, current_project) = self.caller(token)?;
+        if input.project_id.as_ref() == Some(&current_project) {
+            input.project_id = None;
+        }
+        let project = input.project_id.clone().unwrap_or(current_project);
+        let access = self.agent_project_access(token, &project, true)?;
         if self.db.query_row(
             "SELECT plan_mode FROM turn_effect WHERE run_id=?",
             [&caller_run.0],
@@ -189,9 +316,17 @@ impl Database {
                     inventory::require_repository(&root)?;
                     Some(inventory::resolve_base(
                         &root,
-                        base_ref.as_deref().or(policy.workspace_base_ref.as_deref()),
-                        start_from_origin
-                            .unwrap_or(base_ref.is_none() && policy.workspace_start_from_origin),
+                        base_ref.as_deref().or(match &access {
+                            Some(access) => access.workspace_base_ref.as_deref(),
+                            None => policy.workspace_base_ref.as_deref(),
+                        }),
+                        start_from_origin.unwrap_or(
+                            base_ref.is_none()
+                                && match &access {
+                                    Some(access) => access.workspace_start_from_origin,
+                                    None => policy.workspace_start_from_origin,
+                                },
+                        ),
                     )?)
                 }
                 _ => checkout.as_ref().and_then(|checkout| checkout.head.clone()),
@@ -207,7 +342,7 @@ impl Database {
             let command = CommandId(new_id());
             let thread = ThreadId(new_id());
             self.db.execute(
-                "INSERT INTO agent_workspace_launch VALUES(?,?,?,?,?,?)",
+                "INSERT INTO agent_workspace_launch(caller_thread,request_key,intent,command_id,thread_id,plan) VALUES(?,?,?,?,?,?)",
                 params![
                     caller.0,
                     input.client_request_id.0,
@@ -287,7 +422,7 @@ impl Database {
                 "UPDATE agent_workspace_launch SET plan=? WHERE command_id=?",
                 params![serde_json::to_string(&plan)?, command.0],
             )?;
-            self.caller(token)?;
+            self.agent_project_access(token, &project, true)?;
             let (receipt, work) = self.dispatch_with_intent(
                 &Command {
                     id: command.clone(),

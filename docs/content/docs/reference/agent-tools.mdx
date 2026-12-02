@@ -15,15 +15,16 @@ When the host enables agent tools, supported providers receive a loopback Stream
 | `request_secret` | Request a secret from the host. Poll with the same key and label to receive the decision and any one-use reference. Requires `secret_ttl_seconds`. |
 | `pending_request` | List, read, or answer eligible provider questions. Answers use the supplied question IDs. |
 | `create_threads` | Create 1–20 independent peers in the caller’s project and checkout. Retry with the same key and ordered entries. |
-| `thread_read` | Page through messages or activity in the current conversation, a project peer, or an owned delegated child. Use `nextCursor` for older history and `nextTextOffset` to continue reading a message body. |
+| `thread_read` | Page through messages or activity in the current conversation, a project peer, an authorized launched thread, or an owned delegated child. Use `nextCursor` for older history and `nextTextOffset` to continue reading a message body. |
 | `thread_search` | Search top-level conversations in the caller's project by title or saved message text. |
-| `thread_wait` | Observe a specific run or the latest run in a project conversation or owned child. Returns on completion, pending human input, or timeout. |
+| `thread_wait` | Observe a specific run or the latest run in a project conversation, an authorized launched thread, or an owned child. Returns on completion, pending human input, or timeout. |
 | `thread_update` | Rename the caller's top-level conversation using the `titleRevision` from `thread_read` and a stable request key. |
-| `project_read` | Read the caller's project root and available Git defaults. |
+| `project_list` | List registered projects visible to the run, with their IDs, titles, and launch grants. |
+| `project_read` | Read a visible project's root and available Git defaults. |
 | `worktree_status` | Report the caller's bound checkout, branch, HEAD, and setup state. |
-| `worktree_list` | List Git-registered checkouts of the caller's project, including detached worktrees. |
+| `worktree_list` | List Git-registered checkouts of a visible project, including detached worktrees. |
 | `project_refs` | List local and locally known remote-tracking branches. |
-| `thread_launch` | Start an independent conversation in the project root, an existing worktree, or a new managed worktree. Reuse `clientRequestId` for retries. |
+| `thread_launch` | Start an independent conversation in the project root, an existing worktree, or a new managed worktree. Use `projectId` to select a host-authorized destination. Reuse `clientRequestId` for retries. |
 | `repository_list` | List bindings in the caller's project. |
 | `pull_request_read` | Read a GitHub pull request by exact number. |
 | `pull_request_list` | Page through GitHub pull requests by state and branch. |
@@ -39,7 +40,9 @@ When the host enables agent tools, supported providers receive a loopback Stream
 
 Use the tool schemas exposed by MCP for arguments. Fields such as `threadId`, `runId`, and `clientRequestId` are camelCase. Retain a stable `clientRequestId` for retries of the same write and use a new one for a new intent.
 
-The project and worktree tools require the `application` feature. `thread_launch` uses the caller's provider instance and denies launches from plan mode. Hosts can set `workspace_base_ref` and `workspace_start_from_origin` in `AgentPolicy`. Remote bases use locally known refs. Fetching and configured setup commands belong to the host's workspace workflow.
+The project and worktree tools require the `application` feature. `thread_launch` uses the caller's provider instance and denies launches from plan mode. Hosts can set `workspace_base_ref` and `workspace_start_from_origin` in `AgentPolicy`. Remote bases use locally known refs. Remote ref refresh belongs to the host. Hosts can supply an explicit setup command for a newly provisioned worktree through `HugglerOptions::agent_workspace_setup`. Setup must succeed before launch acceptance.
+
+Use `projectId` on `project_read`, `project_refs`, and `worktree_list` to inspect a visible destination. Omit it to inspect the caller's project. Hosts grant visibility and launch permission for a specific run through `Huggler::set_agent_project_access`. A cross-project launch grants the source conversation access to that exact thread through `thread_read` and `thread_wait`. Hosts can withdraw that access with `Huggler::revoke_agent_launch_follow`.
 
 Repository tools require the `application` feature. Configure `HugglerOptions::agent_repository_access` with an `AgentRepositoryAccess` implementation to supply credentials and an optional default repository binding. Fork checks require a binding for the head repository in the same project and at the same service origin.
 

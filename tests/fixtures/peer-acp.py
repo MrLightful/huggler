@@ -184,7 +184,9 @@ for line in sys.stdin:
         elif text.startswith("attachment display fixture"):
             assert "raw attachment fixture contents" in text
             finish("Attachment received")
-        elif text == "report checkout":
+        elif text in ("report checkout", "report checkout after setup"):
+            if text.endswith("after setup"):
+                assert Path("setup-marker").is_file()
             finish(json.dumps({"cwd": str(Path.cwd()), "status": call("worktree_status")}))
         elif text.startswith("workspace setup rejection "):
             linked = json.loads(text.removeprefix("workspace setup rejection "))
@@ -199,6 +201,65 @@ for line in sys.stdin:
                 prompt="report checkout")
             assert result["code"] == "forbidden", result
             finish("Launch revoked before acceptance")
+        elif text.startswith("cross-project launch "):
+            args = json.loads(text.removeprefix("cross-project launch "))
+            dest = args["destination"]
+            root = {"type": "root"}
+            def start(key, strategy, **extra):
+                return call("thread_launch", projectId=dest, title=key,
+                            clientRequestId=key, workspaceStrategy=strategy, **extra)
+            assert start("before-grant", root)["code"] == "forbidden"
+            Path(args["ready"]).touch()
+            deadline = time.monotonic() + 5
+            while not Path(args["granted"]).exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            page = call("project_list", limit=1)
+            rest = call("project_list", cursor=page["nextCursor"])
+            projects = page["projects"] + rest["projects"]
+            assert {p["projectId"] for p in projects} == {args["source"], dest, args["visible"]}
+            assert call("project_read", projectId=dest)["root"] == args["root"]
+            assert call("project_read", projectId=args["hidden"])["code"] == "forbidden"
+            assert call("project_refs", projectId=dest)["refs"]
+            assert any(w["path"] == args["linked"] for w in
+                       call("worktree_list", projectId=dest)["worktrees"])
+            assert call("thread_launch", projectId=args["visible"], title="Denied",
+                        workspaceStrategy=root, clientRequestId="denied")["code"] == "forbidden"
+            assert call("thread_read", threadId=args["unrelated"])["code"] == "forbidden"
+            assert start("wrong checkout", {"type": "existing_worktree",
+                         "worktreePath": args["origin"]})["code"] == "forbidden"
+            receipt = None
+            for key, strategy in [
+                ("destination root", root),
+                ("destination linked", {"type": "existing_worktree", "worktreePath": args["linked"]}),
+                ("destination managed", {"type": "worktree", "branch": "cross-project-fixture"}),
+            ]:
+                prompt = "report checkout"
+                if strategy["type"] == "worktree":
+                    prompt = "report checkout after setup"
+                    failed = start(key, strategy, prompt=prompt)
+                    assert failed["code"] == "invalid" and "setup failed" in failed["detail"], failed
+                    Path(args["allowSetup"]).touch()
+                receipt = start(key, strategy, prompt=prompt)
+                assert receipt == start(key, strategy, prompt=prompt), receipt
+                assert receipt["projectId"] == dest, receipt
+                assert call("thread_wait", threadId=receipt["threadId"],
+                            runId=receipt["runId"], timeoutMs=4000)["status"] == "completed"
+                report = json.loads(call("thread_read", threadId=receipt["threadId"])
+                                    ["messages"][0]["message"]["text"])
+                assert report["cwd"] == receipt["checkoutPath"] and report["status"]["projectId"] == dest
+            assert call("thread_launch", title="destination root", clientRequestId="destination root",
+                        workspaceStrategy=root, prompt="report checkout")["code"] == "conflict"
+            assert deliver(receipt["threadId"], "no-send", "hello")["code"] == "forbidden"
+            finish(json.dumps(receipt))
+        elif text.startswith("cross-project follow "):
+            args = json.loads(text.removeprefix("cross-project follow "))
+            read = call("thread_read", threadId=args["thread"])
+            wait = call("thread_wait", threadId=args["thread"])
+            if args["allowed"]:
+                assert read["threadId"] == args["thread"] and wait["status"] == "completed"
+            else:
+                assert read["code"] == wait["code"] == "forbidden"
+            finish("Checked cross-project follow access")
         elif text.startswith("workspace tools "):
             args = json.loads(text.removeprefix("workspace tools "))
             assert {"project_read", "worktree_status", "worktree_list", "project_refs", "thread_launch"} <= {
