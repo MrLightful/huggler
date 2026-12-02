@@ -14,7 +14,18 @@ pub(super) enum RefKind {
 
 #[derive(Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct InventoryPage {
+struct InventoryPage {
+    pub query: Option<String>,
+    pub cursor: Option<String>,
+    #[schemars(range(min = 1, max = 100))]
+    pub limit: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WorktreePage {
+    #[schemars(with = "Option<String>")]
+    project_id: Option<ProjectId>,
     pub query: Option<String>,
     pub cursor: Option<String>,
     #[schemars(range(min = 1, max = 100))]
@@ -24,6 +35,8 @@ pub(super) struct InventoryPage {
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct RefPage {
+    #[schemars(with = "Option<String>")]
+    pub project_id: Option<ProjectId>,
     pub query: Option<String>,
     pub cursor: Option<String>,
     #[schemars(range(min = 1, max = 100))]
@@ -32,10 +45,17 @@ pub(super) struct RefPage {
     pub kind: RefKind,
 }
 
-pub(super) enum ProjectRead {
-    Project,
+#[derive(Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProjectTarget {
+    #[schemars(with = "Option<String>")]
+    project_id: Option<ProjectId>,
+}
+
+enum ProjectRead {
+    Project(Option<ProjectId>),
     Status,
-    Worktrees(InventoryPage),
+    Worktrees(WorktreePage),
     Refs(RefPage),
 }
 
@@ -48,7 +68,7 @@ struct InventoryCursor {
 }
 
 fn page(
-    project: ProjectId,
+    project: &ProjectId,
     selector: &str,
     input: InventoryPage,
     mut items: Vec<(String, Value)>,
@@ -64,7 +84,7 @@ fn page(
         })
         .transpose()?;
     if cursor.as_ref().is_some_and(|cursor| {
-        cursor.project != project || cursor.selector != selector || cursor.query != query
+        &cursor.project != project || cursor.selector != selector || cursor.query != query
     }) {
         return Err(Error::Invalid(
             "cursor belongs to a different inventory query".into(),
@@ -95,21 +115,33 @@ fn page(
     }))
 }
 
-fn worktree_details(mut checkout: Value, root: &Path, current: &Path, managed: bool) -> Value {
+fn worktree_details(
+    mut checkout: Value,
+    root: &Path,
+    current: &Path,
+    managed: bool,
+    is_caller_project: bool,
+) -> Value {
     checkout["isRoot"] = json!(checkout["path"] == json!(root));
-    checkout["isCurrent"] = json!(checkout["path"] == json!(current));
+    checkout["isCurrent"] = json!(is_caller_project && checkout["path"] == json!(current));
     checkout["managed"] = json!(managed);
     checkout
 }
 
 impl AgentServer {
-    pub(super) async fn inspect_project(&self, parts: Parts, read: ProjectRead) -> CallToolResult {
+    async fn inspect_project(&self, parts: Parts, read: ProjectRead) -> CallToolResult {
         let runtime = self.0.clone();
         let result = tokio::task::spawn_blocking(move || {
             let token = bearer(&parts.headers)?;
-            let scope = runtime.access(|db| db.project_tool_scope(token))?;
+            let target = match &read {
+                ProjectRead::Project(project) => project.as_ref(),
+                ProjectRead::Status => None,
+                ProjectRead::Worktrees(input) => input.project_id.as_ref(),
+                ProjectRead::Refs(input) => input.project_id.as_ref(),
+            };
+            let scope = runtime.access(|db| db.project_tool_scope(token, target))?;
             let result = match read {
-                ProjectRead::Project => {
+                ProjectRead::Project(_) => {
                     let has_git = inventory::is_checkout(&scope.root);
                     let (branch, remote) = if has_git {
                         inventory::default_branch(&scope.root)
@@ -146,7 +178,7 @@ impl AgentServer {
                     let query = input.query.as_deref().unwrap_or_default().to_ascii_lowercase();
                     let checkouts = inventory::checkouts(&scope.root)?;
                     let entries = runtime.access(|db| {
-                        db.caller(token)?;
+                        db.agent_project_access(token, &scope.project, false)?;
                         checkouts.into_iter().filter_map(|entry| {
                             let key = entry.path.to_string_lossy().into_owned();
                             (key.to_ascii_lowercase().contains(&query)
@@ -154,11 +186,13 @@ impl AgentServer {
                                 .then_some((key, entry))
                         }).map(|(key, entry)| {
                             let managed = db.manages_checkout(&entry.path)?;
-                            let value = worktree_details(json!(entry), &scope.root, &scope.checkout, managed);
+                            let value = worktree_details(json!(entry), &scope.root, &scope.checkout, managed, scope.is_caller_project);
                             Ok((key, value))
                         }).collect::<HostResult<Vec<_>>>()
                     })?;
-                    page(scope.project, "worktrees", input, entries, "worktrees")
+                    page(&scope.project, "worktrees", InventoryPage {
+                        query: input.query, cursor: input.cursor, limit: input.limit,
+                    }, entries, "worktrees")
                 }
                 ProjectRead::Refs(input) => {
                     let (selector, namespaces): (&str, &[&str]) = match input.kind {
@@ -171,12 +205,12 @@ impl AgentServer {
                         .filter(|entry| entry.name.to_ascii_lowercase().contains(&query))
                         .map(|entry| (entry.name.clone(), json!(entry)))
                         .collect();
-                    page(scope.project, selector, InventoryPage {
+                    page(&scope.project, selector, InventoryPage {
                         query: input.query, cursor: input.cursor, limit: input.limit,
                     }, entries, "refs")
                 }
             };
-            runtime.access(|db| db.caller(token))?;
+            runtime.access(|db| db.agent_project_access(token, &scope.project, false))?;
             result
         }).await.unwrap_or_else(|error| Err(Error::Worker(error.to_string())));
         self.tool_result(result)
@@ -185,9 +219,39 @@ impl AgentServer {
 
 #[tool_router(router = workspace_tool_router, vis = "pub(super)")]
 impl AgentServer {
-    #[tool(description = "Read the registered project root and its available Git defaults.")]
-    async fn project_read(&self, Extension(parts): Extension<Parts>) -> CallToolResult {
-        self.inspect_project(parts, ProjectRead::Project).await
+    #[tool(
+        description = "List registered projects visible to this run and whether it can launch there."
+    )]
+    fn project_list(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(input): Parameters<InventoryPage>,
+    ) -> CallToolResult {
+        self.tool_result(self.0.access(|db| {
+            let (project, mut entries) = db.agent_projects(bearer(&parts.headers)?)?;
+            if let Some(query) = &input.query {
+                let query = query.to_ascii_lowercase();
+                entries.retain(|(id, entry)| {
+                    id.to_ascii_lowercase().contains(&query)
+                        || entry["title"]
+                            .as_str()
+                            .is_some_and(|title| title.to_ascii_lowercase().contains(&query))
+                });
+            }
+            page(&project, "projects", input, entries, "projects")
+        }))
+    }
+
+    #[tool(
+        description = "Read the registered project root and its Git defaults. Omit projectId for your project."
+    )]
+    async fn project_read(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(input): Parameters<ProjectTarget>,
+    ) -> CallToolResult {
+        self.inspect_project(parts, ProjectRead::Project(input.project_id))
+            .await
     }
 
     #[tool(
@@ -198,19 +262,19 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "List Git-registered checkouts in your project, including detached worktrees."
+        description = "List Git-registered checkouts in a visible project, including detached worktrees."
     )]
     async fn worktree_list(
         &self,
         Extension(parts): Extension<Parts>,
-        Parameters(input): Parameters<InventoryPage>,
+        Parameters(input): Parameters<WorktreePage>,
     ) -> CallToolResult {
         self.inspect_project(parts, ProjectRead::Worktrees(input))
             .await
     }
 
     #[tool(
-        description = "List local and locally known remote-tracking branches in your project. This does not fetch."
+        description = "List local and locally known remote-tracking branches in a visible project. This does not fetch."
     )]
     async fn project_refs(
         &self,
@@ -221,7 +285,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Start an independent top-level conversation only when the user asks for a separate conversation. Select the project root, an existing worktree, or a new worktree. Reuse clientRequestId for retries. For a delegated child use delegate_task."
+        description = "Start an independent top-level conversation only when the user asks for a separate conversation. Omit projectId for your project or select an authorized destination. Select the project root, an existing worktree, or a new worktree. Reuse clientRequestId for retries. For a delegated child use delegate_task."
     )]
     async fn thread_launch(
         &self,

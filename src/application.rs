@@ -19,6 +19,33 @@ pub struct AgentPolicy {
     /// Maximum seconds between request and consumption. None disables requests.
     pub secret_ttl_seconds: Option<u32>,
 }
+/// Host-authorized visibility and launch defaults for a registered project.
+#[cfg(feature = "application")]
+#[derive(Clone, Debug, Default)]
+pub struct AgentProjectAccess {
+    pub title: String,
+    pub can_launch: bool,
+    pub workspace_base_ref: Option<String>,
+    pub workspace_start_from_origin: bool,
+}
+/// Explicit command selected by the host for a newly provisioned worktree.
+#[cfg(feature = "application")]
+#[derive(Clone, Debug)]
+pub struct AgentWorkspaceSetupCommand {
+    pub program: std::path::PathBuf,
+    pub args: Vec<String>,
+}
+
+/// Select optional setup for an agent-created worktree in a registered project.
+#[cfg(feature = "application")]
+pub trait AgentWorkspaceSetup: std::fmt::Debug + Send + Sync {
+    fn command(
+        &self,
+        project: &ProjectId,
+        checkout: &Path,
+    ) -> Result<Option<AgentWorkspaceSetupCommand>>;
+}
+
 #[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Theme {
@@ -43,6 +70,35 @@ pub struct SecretRequest {
     pub expires: i64,
 }
 impl Huggler {
+    /// Grant visibility (and optionally launch permission) to a specific run.
+    /// Passing None withdraws access for that run.
+    #[cfg(feature = "application")]
+    pub fn set_agent_project_access(
+        &self,
+        run: &RunId,
+        project: &ProjectId,
+        access: Option<&AgentProjectAccess>,
+    ) -> Result<()> {
+        self.shared
+            .access(|db| db.set_agent_project_access(run, project, access))
+    }
+
+    /// Withdraw a source conversation's ability to read and wait on a launched thread.
+    #[cfg(feature = "application")]
+    pub fn revoke_agent_launch_follow(
+        &self,
+        source: &ThreadId,
+        launched: &ThreadId,
+    ) -> Result<bool> {
+        let revoked = self
+            .shared
+            .access(|db| db.revoke_agent_launch_follow(source, launched))?;
+        if revoked {
+            self.shared.notify_changed();
+        }
+        Ok(revoked)
+    }
+
     pub fn preferences(&self) -> Result<Preferences> {
         self.shared.access(|db| db.preferences())
     }

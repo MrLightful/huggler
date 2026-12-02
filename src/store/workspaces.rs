@@ -704,13 +704,9 @@ impl Database {
                 }
             }
         }
-        // Agent launches stay in the source project. Recheck the grant
-        // after preparing Git and before accepting the conversation.
+        // Recheck destination authorization after preparing Git and before acceptance.
         let (thread_project, checkout_path) = if let WorktreeLaunchMode::AgentAccept(token) = mode {
-            let (_, _, caller_project) = self.caller(token)?;
-            if caller_project != source {
-                return Err(Error::Forbidden);
-            }
+            self.agent_project_access(token, &source, true)?;
             (
                 source,
                 Some(CheckoutBinding {

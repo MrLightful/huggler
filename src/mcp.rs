@@ -490,7 +490,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Read messages or activity in this conversation, a project peer, or a delegated child you own. Use nextCursor for older history. Read a message body with messageId and continue with nextTextOffset."
+        description = "Read messages or activity in this conversation, a project peer, an authorized launched thread, or a delegated child you own. Use nextCursor for older history. Read a message body with messageId and continue with nextTextOffset."
     )]
     fn thread_read(
         &self,
@@ -708,7 +708,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "Wait for a run in a project conversation or a delegated child you own. Omit runId to observe the latest run. Returns when the run finishes, needs human input, or times out."
+        description = "Wait for a run in a project conversation, an authorized launched thread, or a delegated child you own. Omit runId to observe the latest run. Returns when the run finishes, needs human input, or times out."
     )]
     async fn thread_wait(
         &self,

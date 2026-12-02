@@ -37,6 +37,9 @@ pub struct HugglerOptions {
     /// Host-selected credentials and default binding for agent repository reads.
     #[cfg(feature = "application")]
     pub agent_repository_access: Option<Arc<dyn crate::repository::AgentRepositoryAccess>>,
+    /// Host-selected setup for newly provisioned agent worktrees.
+    #[cfg(feature = "application")]
+    pub agent_workspace_setup: Option<Arc<dyn crate::application::AgentWorkspaceSetup>>,
     /// Continue an idle independent Codex thread after a provider-reported quota reset.
     pub auto_resume_usage_limits: bool,
     /// Ask Codex for an optional follow-up after eligible independent conversations.
@@ -66,6 +69,8 @@ impl HugglerOptions {
             agent_policy: Default::default(),
             #[cfg(feature = "application")]
             agent_repository_access: None,
+            #[cfg(feature = "application")]
+            agent_workspace_setup: None,
             auto_resume_usage_limits: false,
             prompt_suggestions: false,
             instances: vec![],
@@ -125,6 +130,8 @@ pub(crate) struct Shared {
     pub(crate) agent_policy: crate::application::AgentPolicy,
     #[cfg(feature = "application")]
     pub(crate) agent_repository_access: Option<Arc<dyn crate::repository::AgentRepositoryAccess>>,
+    #[cfg(feature = "application")]
+    agent_workspace_setup: Option<Arc<dyn crate::application::AgentWorkspaceSetup>>,
     prompt_suggestions: bool,
     registry: crate::providers::registry::Registry,
     endpoint: Option<String>,
@@ -219,6 +226,12 @@ impl Shared {
                 WorktreeBranch::FromTitle(input.title.trim()),
                 WorktreeBranch::Exact,
             );
+            let destination = self.access(|db| {
+                let (_, _, current) = db.caller(token)?;
+                let destination = input.project_id.clone().unwrap_or(current);
+                db.agent_project_access(token, &destination, true)?;
+                Ok(destination)
+            })?;
             work.checkout.prepare()?;
             crate::worktree::ensure_launch_branch(
                 std::path::Path::new(&work.checkout.path),
@@ -226,11 +239,34 @@ impl Shared {
                 &work.branch,
                 |replacement| {
                     self.access(|db| {
-                        db.caller(token)?;
+                        db.agent_project_access(token, &destination, true)?;
                         db.record_launch_branch(&work.command, replacement)
                     })
                 },
             )?;
+            if let Some(setup) = &self.agent_workspace_setup {
+                let ready = self.access(|db| {
+                    db.agent_project_access(token, &destination, true)?;
+                    Ok(matches!(
+                        db.setup_status(&work.project)?,
+                        Some(crate::workspace::SetupStatus::Ready)
+                    ))
+                })?;
+                if !ready
+                    && let Some(command) =
+                        setup.command(&destination, Path::new(&work.checkout.path))?
+                {
+                    self.access(|db| db.agent_project_access(token, &destination, true))?;
+                    let status = self.handle.block_on(self.setup_workspace(
+                        &work.project,
+                        &command.program,
+                        &command.args,
+                    ))?;
+                    if let crate::workspace::SetupStatus::Failed(detail) = status {
+                        return Err(Error::Invalid(format!("workspace setup failed: {detail}")));
+                    }
+                }
+            }
             match self
                 .schedule(|db| db.launch_agent_workspace(token, input, &self.agent_policy, true))?
             {
@@ -585,6 +621,8 @@ impl Huggler {
             agent_policy: options.agent_policy,
             #[cfg(feature = "application")]
             agent_repository_access: options.agent_repository_access,
+            #[cfg(feature = "application")]
+            agent_workspace_setup: options.agent_workspace_setup,
             output,
             tool_catalog,
             prompt_suggestions: options.prompt_suggestions,

@@ -13,10 +13,21 @@ impl Huggler {
         program: &Path,
         args: &[String],
     ) -> Result<SetupStatus> {
+        self.shared.setup_workspace(project, program, args).await
+    }
+}
+
+impl Shared {
+    pub(super) async fn setup_workspace(
+        self: &Arc<Self>,
+        project: &ProjectId,
+        program: &Path,
+        args: &[String],
+    ) -> Result<SetupStatus> {
         let (send, receive) = tokio::sync::oneshot::channel();
         {
-            let shared = self.shared.clone();
-            let mut gate = self.shared.workers.lock().unwrap();
+            let shared = self.clone();
+            let mut gate = self.workers.lock().unwrap();
             let workers = gate.as_mut().ok_or(Error::Closed)?;
             let root = shared.access(|db| db.begin_setup(project))?;
             let mut command = tokio::process::Command::new(program);
@@ -63,7 +74,7 @@ impl Huggler {
                         .and_then(|db| db.end_setup(&project, failure));
                     let _ = send.send(result);
                 },
-                &self.shared.handle,
+                &self.handle,
             );
         }
         receive.await.map_err(|_| Error::Closed)?

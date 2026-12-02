@@ -13,7 +13,11 @@ impl Database {
         };
         self.db
             .query_row(
-                "SELECT 1 FROM thread t WHERE t.id=?1 AND t.project=?2
+                "SELECT 1 FROM thread t WHERE t.id=?1 AND (t.project=?2 OR EXISTS (
+                    SELECT 1 FROM agent_workspace_launch l
+                    JOIN receipt r ON r.command_id=l.command_id
+                    WHERE l.caller_thread=?3 AND l.thread_id=t.id AND l.follow_revoked=0
+                 ))
                  AND NOT EXISTS (
                     SELECT 1 FROM delegated_task d WHERE d.child_thread=t.id
                     AND d.request_key IS NOT NULL AND d.parent_thread!=?3

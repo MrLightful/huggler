@@ -1067,3 +1067,146 @@ async fn github_repository_tools_enforce_binding_and_read_exact_head_over_mcp() 
     sink.abort();
     rt.close().await
 }
+
+#[cfg(feature = "application")]
+#[tokio::test]
+async fn cross_project_launch_requires_host_access_and_follows_only_launched_threads() -> Result<()>
+{
+    use application::{AgentWorkspaceSetup, AgentWorkspaceSetupCommand};
+
+    #[derive(Debug)]
+    struct Setup(std::path::PathBuf);
+
+    impl AgentWorkspaceSetup for Setup {
+        fn command(&self, _: &ProjectId, _: &Path) -> Result<Option<AgentWorkspaceSetupCommand>> {
+            Ok(Some(AgentWorkspaceSetupCommand {
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    r#"test -f "$1" && touch setup-marker"#.into(),
+                    "fixture".into(),
+                    self.0.to_str().unwrap().into(),
+                ],
+            }))
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("source");
+    let dest = dir.path().join("destination");
+    let visible = dir.path().join("visible");
+    let hidden = dir.path().join("hidden");
+    let linked = dir.path().join("linked");
+    checkout(&source);
+    checkout(&dest);
+    checkout(&visible);
+    checkout(&hidden);
+    for args in [
+        vec!["symbolic-ref", "HEAD", "refs/heads/main"],
+        vec![
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.com",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "Fixture base",
+        ],
+        vec![
+            "worktree",
+            "add",
+            "--detach",
+            linked.to_str().unwrap(),
+            "HEAD",
+        ],
+    ] {
+        let output = std::process::Command::new("git")
+            .current_dir(&dest)
+            .args(args)
+            .output()?;
+        assert!(output.status.success(), "{:?}", output);
+    }
+    let mut options = HugglerOptions::new(dir.path().join("state"));
+    options.agent_tools = true;
+    let allow_setup = dir.path().join("allow-setup");
+    options.agent_workspace_setup = Some(std::sync::Arc::new(Setup(allow_setup.clone())));
+    options.claude_agent.executable =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/peer-acp.py");
+    let rt = Huggler::open(options.clone()).await?;
+    let source = rt.open_project(source)?;
+    let destination = rt.open_project(dest)?;
+    let visible = rt.open_project(visible)?;
+    let hidden = rt.open_project(hidden)?;
+    let caller = launch(&rt, &source, "source", Provider::ClaudeAgent);
+    let unrelated = launch(&rt, &destination, "unrelated", Provider::ClaudeAgent);
+    let ready = dir.path().join("ready");
+    let granted = dir.path().join("granted");
+    let args = json!({
+        "source": source.id, "origin": source.root,
+        "destination": destination.id, "root": destination.root,
+        "visible": visible.id, "hidden": hidden.id,
+        "linked": linked.canonicalize()?, "unrelated": unrelated,
+        "ready": ready, "granted": granted, "allowSetup": allow_setup,
+    });
+    let run = rt
+        .send(
+            CommandId("cross-project".into()),
+            caller.clone(),
+            format!("cross-project launch {args}"),
+        )?
+        .run_id
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !ready.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("provider reached the grant checkpoint");
+    rt.set_agent_project_access(
+        &run,
+        &visible.id,
+        Some(&application::AgentProjectAccess {
+            title: "Visible only".into(),
+            ..Default::default()
+        }),
+    )?;
+    rt.set_agent_project_access(
+        &run,
+        &destination.id,
+        Some(&application::AgentProjectAccess {
+            title: "Destination".into(),
+            can_launch: true,
+            workspace_base_ref: Some("refs/heads/main".into()),
+            ..Default::default()
+        }),
+    )?;
+    std::fs::write(granted, [])?;
+    completed(&rt, &caller, &run).await;
+    let receipt: Value = serde_json::from_str(&rt.read(&caller)?.messages.last().unwrap().text)?;
+    let target = ThreadId(receipt["threadId"].as_str().unwrap().into());
+    rt.close().await?;
+
+    let rt = Huggler::open(options).await?;
+    for allowed in [true, false] {
+        if !allowed {
+            assert!(rt.revoke_agent_launch_follow(&caller, &target)?);
+        }
+        let args = json!({"thread": target, "allowed": allowed});
+        let run = rt
+            .send(
+                CommandId(format!("cross-project-follow-{allowed}")),
+                caller.clone(),
+                format!("cross-project follow {args}"),
+            )?
+            .run_id
+            .unwrap();
+        completed(&rt, &caller, &run).await;
+        assert_eq!(
+            rt.read(&caller)?.messages.last().unwrap().text,
+            "Checked cross-project follow access"
+        );
+    }
+    rt.close().await
+}
