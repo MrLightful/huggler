@@ -8,8 +8,10 @@
 //! Deserialize a [machine target](super::Target) using
 //! `{"type":"railway_cloud_agent","agent":"your-agent-id"}` and pass it to
 //! [Connection::open](super::Connection::open). A connection can wake the VM
-//! through Railway. Each request uses a non-interactive SSH command, so
-//! the daemon must also be started again if the VM stops it on sleep.
+//! through Railway. Each request opens a non-interactive SSH session. Railway
+//! remembers the selected agent for its environment and may leave a woken VM
+//! running even if the daemon could not answer. Start the daemon again if sleep
+//! stopped it.
 //! This SSH command transport was checked against Railway CLI 5.71.0's
 //! command contract and exercised with a local CLI fixture.
 
@@ -28,15 +30,25 @@ use tokio::{io::AsyncWriteExt, process::Command};
 #[serde(transparent)]
 pub struct CloudAgentId(pub String);
 
+/// Railway project containing a Cloud Agent.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RailwayProjectId(pub String);
+
+/// Railway environment containing a Cloud Agent.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RailwayEnvironmentId(pub String);
+
 /// An inventory entry reported by Railway. Keep IDs when display names are unavailable.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudAgent {
     pub id: CloudAgentId,
     pub name: String,
-    pub project_id: String,
+    pub project_id: RailwayProjectId,
     pub project: Option<String>,
-    pub environment_id: String,
+    pub environment_id: RailwayEnvironmentId,
     pub environment: Option<String>,
     /// Railway's status label, including labels introduced by newer CLI versions.
     pub status: String,
@@ -62,9 +74,8 @@ pub async fn list_agents(executable: Option<&Path>) -> Result<Vec<CloudAgent>, C
         Duration::from_secs(30),
     )
     .await?;
-    serde_json::from_slice(&output.stdout).map_err(|_| {
-        ClientError::Railway("The CLI returned an incompatible Cloud Agent list.".into())
-    })
+    serde_json::from_slice(&output.stdout)
+        .map_err(|_| cli_error("The CLI returned an incompatible Cloud Agent list."))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -78,7 +89,8 @@ pub struct Target {
 
 impl Target {
     /// Check whether the target can answer Huggler requests and return its identity and version.
-    /// This opens an SSH session and can wake a sleeping agent.
+    /// This opens an SSH session and can wake a sleeping agent, even when the
+    /// daemon is unavailable. Use [list_agents] to inspect VM state without waking it.
     pub async fn check_readiness(&self) -> Result<Machine, ClientError> {
         match self
             .request(&Call {
@@ -103,9 +115,7 @@ impl Target {
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
         {
-            return Err(ClientError::Railway(
-                "Enter an existing Cloud Agent name or ID.".into(),
-            ));
+            return Err(cli_error("Enter an existing Cloud Agent name or ID."));
         }
         let body = serde_json::to_vec(call).map_err(|_| ClientError::Protocol)?;
         if body.len() > BODY_LIMIT {
@@ -155,9 +165,9 @@ async fn run_cli(
     command.process_group(0);
     let mut child = command.spawn().map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
-            ClientError::Railway("Install the Railway CLI or configure its executable path.".into())
+            cli_error("Install the Railway CLI or configure its executable path.")
         } else {
-            ClientError::Railway(error.to_string())
+            cli_error(error)
         }
     })?;
     let mut process_group = ProcessGroup(child.id());
@@ -174,14 +184,14 @@ async fn run_cli(
         )
     })
     .await
-    .map_err(|_| ClientError::Railway(format!("Timed out running railway ca {operation}.")))?;
+    .map_err(|_| cli_error(format!("Timed out running railway ca {operation}.")))?;
 
-    let output = output.map_err(|error| ClientError::Railway(error.to_string()))?;
+    let output = output.map_err(cli_error)?;
     process_group.0 = None;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail: String = stderr.trim().chars().take(500).collect();
-        return Err(ClientError::Railway(if detail.is_empty() {
+        return Err(cli_error(if detail.is_empty() {
             let hint = if operation == "ssh" {
                 " Check that hugglerd is installed and serving on the Cloud Agent."
             } else {
@@ -192,8 +202,12 @@ async fn run_cli(
             detail
         }));
     }
-    written.map_err(|error| ClientError::Railway(error.to_string()))?;
+    written.map_err(cli_error)?;
     Ok(output)
+}
+
+fn cli_error(detail: impl std::fmt::Display) -> ClientError {
+    ClientError::Rejected(format!("Railway Cloud Agent: {detail}"))
 }
 
 struct ProcessGroup(Option<u32>);

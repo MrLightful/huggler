@@ -86,7 +86,7 @@ HUGGLER_MACHINE_STATE_DIR="$dir/state" exec "$dir/hugglerd" request
     };
     assert_eq!(agent.status, "sleeping");
     assert_eq!(agent.project.as_deref(), Some("Build"));
-    assert_eq!(agent.environment_id, "environment-id");
+    assert_eq!(agent.environment_id.0, "environment-id");
     assert_eq!(agent.environment, None);
     let railway_target = agent.target(Some(executable.clone()));
     let ready = railway_target.check_readiness().await.unwrap();
@@ -138,7 +138,7 @@ HUGGLER_MACHINE_STATE_DIR="$dir/state" exec "$dir/hugglerd" request
     service.await.unwrap().unwrap();
     assert!(matches!(
         railway_target.check_readiness().await,
-        Err(ClientError::Railway(message)) if message.contains("hugglerd serve")
+        Err(ClientError::Rejected(message)) if message.contains("hugglerd serve")
     ));
     runtime.close().await.unwrap();
 }

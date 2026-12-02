@@ -211,8 +211,6 @@ pub enum ClientError {
     Connection(#[from] reqwest::Error),
     #[error("the machine returned an incompatible response")]
     Protocol,
-    #[error("Railway Cloud Agent: {0}")]
-    Railway(String),
     #[error("{0}")]
     Rejected(String),
 }
