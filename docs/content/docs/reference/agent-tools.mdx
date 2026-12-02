@@ -15,6 +15,21 @@ When the host enables agent tools, supported providers receive a loopback Stream
 | `request_secret` | Request a secret from the host. Poll with the same key and label to receive the decision and any one-use reference. Requires `secret_ttl_seconds`. |
 | `pending_request` | List, read, or answer eligible provider questions. Answers use the supplied question IDs. |
 | `create_threads` | Create 1–20 independent peers in the caller’s project and checkout. Retry with the same key and ordered entries. |
+| `thread_read` | Page through messages or activity in the current conversation, a project peer, or an owned delegated child. Use `nextCursor` for older history and `nextTextOffset` to continue reading a message body. |
+| `thread_search` | Search top-level conversations in the caller's project by title or saved message text. |
+| `thread_wait` | Observe a specific run or the latest run in a project conversation or owned child. Returns on completion, pending human input, or timeout. |
+| `thread_update` | Rename the caller's top-level conversation using the `titleRevision` from `thread_read` and a stable request key. |
+| `project_read` | Read the caller's project root and available Git defaults. |
+| `worktree_status` | Report the caller's bound checkout, branch, HEAD, and setup state. |
+| `worktree_list` | List Git-registered checkouts of the caller's project, including detached worktrees. |
+| `project_refs` | List local and locally known remote-tracking branches. |
+| `thread_launch` | Start an independent conversation in the project root, an existing worktree, or a new managed worktree. Reuse `clientRequestId` for retries. |
+| `repository_list` | List bindings in the caller's project. |
+| `pull_request_read` | Read a GitHub pull request by exact number. |
+| `pull_request_list` | Page through GitHub pull requests by state and branch. |
+| `pull_request_checks` | Read check runs for the exact GitHub pull request head commit. |
+| `issue_read` | Read a GitHub issue by exact number. |
+| `issue_list` | Page through GitHub issues, excluding pull requests. |
 | `thread_list` | List other threads in the caller’s project. |
 | `thread_send` | Send to an idle or busy peer, or create a follow-up task on an owned child after settlement. |
 | `thread_interrupt` | Interrupt a specific authorized run. Queued work can proceed. A settled target returns its status. |
@@ -23,6 +38,10 @@ When the host enables agent tools, supported providers receive a loopback Stream
 | `task_cancel` | Stop current and queued work in an owned child’s subtree. Completed results remain readable. |
 
 Use the tool schemas exposed by MCP for arguments. Fields such as `threadId`, `runId`, and `clientRequestId` are camelCase. Retain a stable `clientRequestId` for retries of the same write and use a new one for a new intent.
+
+The project and worktree tools require the `application` feature. `thread_launch` uses the caller's provider instance and denies launches from plan mode. Hosts can set `workspace_base_ref` and `workspace_start_from_origin` in `AgentPolicy`. Remote bases use locally known refs. Fetching and configured setup commands belong to the host's workspace workflow.
+
+Repository tools require the `application` feature. Configure `HugglerOptions::agent_repository_access` with an `AgentRepositoryAccess` implementation to supply credentials and an optional default repository binding. Fork checks require a binding for the head repository in the same project and at the same service origin.
 
 ## Scope and policy
 

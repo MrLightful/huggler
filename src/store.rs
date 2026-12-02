@@ -7,6 +7,7 @@ mod benchmarks;
 mod checkpoints;
 mod command_output;
 mod context;
+mod conversation_tools;
 #[cfg(test)]
 mod crash_tests;
 mod creation;
@@ -15,6 +16,10 @@ mod history;
 mod imports;
 mod interrupts;
 mod native_children;
+#[cfg(feature = "application")]
+mod project_tools;
+#[cfg(feature = "application")]
+pub(crate) use project_tools::AgentWorkspaceLaunch;
 mod questions;
 mod queue;
 mod remote;
@@ -36,6 +41,12 @@ use std::{
     fs::File,
     path::{Path, PathBuf},
 };
+
+struct CheckoutBinding<'a> {
+    path: &'a str,
+    common_dir: &'a str,
+    base_commit: &'a str,
+}
 
 fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
@@ -172,6 +183,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/046.sql"),
     include_str!("../migrations/047.sql"),
     include_str!("../migrations/048.sql"),
+    include_str!("../migrations/049.sql"),
+    include_str!("../migrations/050.sql"),
 ];
 
 const RUN_FIELDS: &str = "id, ordinal, status, native_turn, error, queue_held, delivery_slot, usage_limit_reset_at, prompt_suggestion, started_at_ms";
@@ -231,6 +244,12 @@ fn event(tx: &Transaction<'_>, thread: &ThreadId, change: Change) -> Result<i64>
     ) {
         mark_conversation_changed(tx, thread)?;
     }
+    if matches!(change, Change::Launched) {
+        tx.execute(
+            "UPDATE thread_order SET title_revision=activity WHERE id=?",
+            [&thread.0],
+        )?;
+    }
     Ok(sequence)
 }
 
@@ -266,6 +285,25 @@ fn thread_title(db: &Connection, thread: &ThreadId) -> Result<crate::ThreadTitle
     })
     .optional()?
     .ok_or_else(|| Error::NotFound(thread.to_string()))
+}
+
+fn update_thread_title(tx: &Transaction<'_>, thread: &ThreadId, title: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE thread SET name=? WHERE id=?",
+        params![title, thread.0],
+    )?;
+    tx.execute(
+        "UPDATE thread_order SET title_revision=? WHERE id=?",
+        params![conversation_revision(tx)? + 1, thread.0],
+    )?;
+    event(
+        tx,
+        thread,
+        Change::TitleChanged {
+            title: title.into(),
+        },
+    )?;
+    Ok(())
 }
 
 fn run_event(tx: &Transaction<'_>, thread: &ThreadId, id: &RunId) -> Result<i64> {
@@ -515,6 +553,8 @@ impl Database {
             "UPDATE workspace_setup SET state='failed',detail=? WHERE state='running'",
             [output.text.label("runtime closed during setup")],
         )?;
+        #[cfg(feature = "application")]
+        tx.execute_batch("CREATE TEMP TABLE preparing_agent_workspace(project TEXT PRIMARY KEY)")?;
         tx.execute_batch("CREATE TEMP TABLE discovered_tool(run TEXT, name TEXT, PRIMARY KEY(run,name));
             CREATE TEMP TRIGGER forget_tools AFTER DELETE ON agent_grant BEGIN DELETE FROM discovered_tool WHERE run=OLD.run_id; END;
             UPDATE secret_request SET state='expired' WHERE state IN ('requested','approved');")?;
@@ -583,7 +623,7 @@ impl Database {
 
     pub fn dispatch(&mut self, cmd: &Command) -> Result<(Receipt, DispatchWork)> {
         let action = uploads::receipt_action(&cmd.action)?;
-        self.dispatch_with_intent(cmd, &action, None)
+        self.dispatch_with_intent(cmd, &action, None, None)
     }
 
     fn dispatch_with_intent(
@@ -591,6 +631,7 @@ impl Database {
         cmd: &Command,
         action: &str,
         launch_message: Option<(&str, &[Attachment])>,
+        launch_checkout: Option<CheckoutBinding<'_>>,
     ) -> Result<(Receipt, DispatchWork)> {
         let tx = self.db.transaction()?;
         let prior = tx
@@ -711,9 +752,17 @@ impl Database {
                     _ => ModelOptions::default(),
                 };
                 validate_model_options(&driver, &options)?;
-                let n = tx.execute("INSERT INTO thread(id,name,model,provider,provider_instance,model_effort,model_service_tier,project)
-                    SELECT ?,?,?,?,?,?,?,id FROM project WHERE id=?",
-                    params![thread.0,name,model,driver,instance,options.effort,options.service_tier,project.0])?;
+                if let Some(checkout) = &launch_checkout {
+                    tx.execute(
+                        "INSERT INTO worktree(path,common_dir,base_commit,ready,attachment_only)
+                         VALUES(?,?,?,1,1) ON CONFLICT(path) DO NOTHING",
+                        params![checkout.path, checkout.common_dir, checkout.base_commit],
+                    )?;
+                }
+                let launch_path = launch_checkout.map(|checkout| checkout.path);
+                let n = tx.execute("INSERT INTO thread(id,name,model,provider,provider_instance,model_effort,model_service_tier,worktree_path,project)
+                    SELECT ?,?,?,?,?,?,?,?,id FROM project WHERE id=?",
+                    params![thread.0,name,model,driver,instance,options.effort,options.service_tier,launch_path,project.0])?;
                 if n == 0 {
                     return Err(Error::NotFound(project.to_string()));
                 }
@@ -1042,7 +1091,7 @@ impl Database {
             .db
             .query_row(
                 "SELECT w.path,w.common_dir,w.base_commit,w.ready FROM thread t
-                 JOIN worktree w ON w.path=t.worktree_path WHERE t.id=?",
+                 JOIN worktree w ON w.path=t.worktree_path WHERE t.id=? AND w.attachment_only=0",
                 [&thread.0],
                 |r| {
                     Ok(Worktree {
@@ -1051,6 +1100,26 @@ impl Database {
                         base_commit: r.get(2)?,
                         ready: r.get(3)?,
                     })
+                },
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn attached_checkout(
+        &self,
+        thread: &ThreadId,
+    ) -> Result<Option<(PathBuf, PathBuf)>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT w.path,w.common_dir FROM thread t JOIN worktree w ON w.path=t.worktree_path
+             WHERE t.id=? AND w.attachment_only=1",
+                [&thread.0],
+                |row| {
+                    Ok((
+                        PathBuf::from(row.get::<_, String>(0)?),
+                        PathBuf::from(row.get::<_, String>(1)?),
+                    ))
                 },
             )
             .optional()?)
@@ -1627,21 +1696,7 @@ impl Database {
         if current != *expected || current.name == title {
             return Ok(false);
         }
-        tx.execute(
-            "UPDATE thread SET name=? WHERE id=?",
-            params![title, thread.0],
-        )?;
-        tx.execute(
-            "UPDATE thread_order SET title_revision=? WHERE id=?",
-            params![conversation_revision(&tx)? + 1, thread.0],
-        )?;
-        event(
-            &tx,
-            thread,
-            Change::TitleChanged {
-                title: title.into(),
-            },
-        )?;
+        update_thread_title(&tx, thread, title)?;
         tx.commit()?;
         Ok(true)
     }

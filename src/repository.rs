@@ -1,4 +1,5 @@
 //! Project-bound SCM and issue tracker reads, comments, links and watch delivery.
+pub(crate) mod agent_reads;
 pub mod github;
 
 use crate::*;
@@ -105,23 +106,7 @@ impl Huggler {
         let binding = self
             .shared
             .access(|db| db.repository_binding(project, binding))?;
-        let raw = authorization
-            .filter(|s| !s.trim().is_empty())
-            .ok_or(Error::LoginRequired)?;
-        let mut authorization = HeaderValue::from_str(raw)
-            .map_err(|_| Error::Invalid("invalid authorization header".into()))?;
-        authorization.set_sensitive(true);
-        let http = Client::builder()
-            .user_agent(&self.output().name)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .map_err(transport)?;
-        Ok(RepositoryClient {
-            binding,
-            authorization,
-            http,
-        })
+        RepositoryClient::new(binding, authorization, &self.output().name)
     }
     /// Link a pull-request number or a Linear issue identifier to its project's thread.
     pub fn link_repository_item(
@@ -200,37 +185,149 @@ fn malformed() -> Error {
     Error::Integration("unexpected repository service response".into())
 }
 
+fn validate_response_status(response: &reqwest::Response) -> Result<()> {
+    match response.status().as_u16() {
+        401 => Err(Error::LoginRequired),
+        403 => Err(Error::Forbidden),
+        200..=299 => Ok(()),
+        code => Err(Error::Integration(format!(
+            "repository service returned {code}"
+        ))),
+    }
+}
+
+async fn decode_response(mut response: reqwest::Response) -> Result<Value> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(transport)? {
+        if bytes.len() + chunk.len() > 4 * 1024 * 1024 {
+            return Err(Error::Integration(
+                "repository response exceeds 4 MiB".into(),
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| malformed())
+}
+
+/// Trusted host callbacks for the agent-facing repository tools. Keep
+/// credentials in host storage and return the complete Authorization header.
+pub trait AgentRepositoryAccess: Send + Sync {
+    fn authorization(&self, binding: &Binding) -> Result<Option<String>>;
+
+    fn default_binding(&self, _project: &ProjectId) -> Option<RepositoryBindingId> {
+        None
+    }
+}
+
+impl std::fmt::Debug for dyn AgentRepositoryAccess {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("AgentRepositoryAccess")
+    }
+}
+
 impl RepositoryClient {
+    pub(crate) fn new(
+        binding: Binding,
+        authorization: Option<&str>,
+        user_agent: &str,
+    ) -> Result<Self> {
+        let raw = authorization
+            .filter(|s| !s.trim().is_empty())
+            .ok_or(Error::LoginRequired)?;
+        let mut authorization = HeaderValue::from_str(raw)
+            .map_err(|_| Error::Invalid("invalid authorization header".into()))?;
+        authorization.set_sensitive(true);
+        let http = Client::builder()
+            .user_agent(user_agent)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .map_err(transport)?;
+        Ok(Self {
+            binding,
+            authorization,
+            http,
+        })
+    }
+
     async fn request(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
+        let response = self.send_request(method, path, body, &[]).await?;
+        validate_response_status(&response)?;
+        decode_response(response).await
+    }
+
+    async fn request_page(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        query: &[(&str, String)],
+    ) -> Result<(Value, bool)> {
+        let response = self.send_request(method, path, body, query).await?;
+        match response.status().as_u16() {
+            404 => return Err(Error::NotFound("repository item".into())),
+            429 => return Err(Error::RepositoryRateLimited),
+            403 if response
+                .headers()
+                .get("x-ratelimit-remaining")
+                .is_some_and(|value| value == "0")
+                || response.headers().contains_key("retry-after") =>
+            {
+                return Err(Error::RepositoryRateLimited);
+            }
+            403 => {
+                // Secondary limits can be reported only in the error body.
+                let limited = decode_response(response).await.ok().is_some_and(|value| {
+                    value["message"].as_str().is_some_and(|message| {
+                        let message = message.to_ascii_lowercase();
+                        message.contains("secondary rate limit")
+                            || message.contains("api rate limit exceeded")
+                    })
+                });
+                return Err(if limited {
+                    Error::RepositoryRateLimited
+                } else {
+                    Error::Forbidden
+                });
+            }
+            _ => validate_response_status(&response)?,
+        }
+        let has_next = response
+            .headers()
+            .get_all(reqwest::header::LINK)
+            .iter()
+            .filter_map(|header| header.to_str().ok())
+            .flat_map(|header| header.split('>'))
+            .any(|segment| {
+                // Ignore URI contents, including parameters supplied inside angle brackets.
+                let parameters = segment.split('<').next().unwrap_or_default();
+                parameters.split(';').any(|parameter| {
+                    parameter
+                        .split(',')
+                        .next()
+                        .is_some_and(|value| value.trim() == "rel=\"next\"")
+                })
+            });
+        Ok((decode_response(response).await?, has_next))
+    }
+
+    async fn send_request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        query: &[(&str, String)],
+    ) -> Result<reqwest::Response> {
         let mut request = self
             .http
             .request(method, format!("{}{path}", self.binding.origin))
             .header("Authorization", self.authorization.clone())
-            .header("Accept", "application/json");
+            .header("Accept", "application/json")
+            .query(query);
         if let Some(body) = body {
             request = request.json(&body);
         }
-        let mut response = request.send().await.map_err(transport)?;
-        match response.status().as_u16() {
-            401 => return Err(Error::LoginRequired),
-            403 => return Err(Error::Forbidden),
-            200..=299 => (),
-            code => {
-                return Err(Error::Integration(format!(
-                    "repository service returned {code}"
-                )));
-            }
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(transport)? {
-            if bytes.len() + chunk.len() > 4 * 1024 * 1024 {
-                return Err(Error::Integration(
-                    "repository response exceeds 4 MiB".into(),
-                ));
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        serde_json::from_slice(&bytes).map_err(|_| malformed())
+        request.send().await.map_err(transport)
     }
 
     /// Fetch the first service page of pull requests, or the first page of issues in a Linear team.

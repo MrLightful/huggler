@@ -1401,6 +1401,17 @@ async fn github_pull_request_lookup_uses_the_bound_repository_and_exact_number()
     )?;
     let client = rt.repository_client(&project.id, &binding.id, Some("Bearer recorded"))?;
 
+    for state in [
+        PullRequestState::Open,
+        PullRequestState::Merged,
+        PullRequestState::Closed,
+    ] {
+        assert_eq!(
+            serde_json::from_value::<PullRequestState>(serde_json::to_value(state)?)?,
+            state
+        );
+    }
+
     let pr = client.github_pull_request(7).await?;
     assert_eq!(pr.repository, "Acme/SDK");
     assert_eq!(pr.number, 7);

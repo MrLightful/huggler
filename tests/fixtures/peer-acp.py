@@ -103,11 +103,21 @@ for line in sys.stdin:
         text = params["prompt"][0]["text"]
         tools = mcp("tools/list", {})["result"]["tools"]
         if client["name"] == "atlas":
-            if text == "exercise catalog":
+            if text in {"exercise catalog", "exercise repository catalog"}:
                 assert {t["name"] for t in tools} == {"find", "capabilities"}
                 available = call("capabilities")
-                assert available["deferred"] and set(available["tools"]) == {
-                    "find", "capabilities", "start_peer", "deliver"}
+                names = {"find", "capabilities", "start_peer", "deliver", "read_conversation"}
+                if text == "exercise repository catalog":
+                    names.add("repositories")
+                    assert call("repositories") == {"failure": "denied"}
+                    assert call("find", query="repositories")["tools"][0]["name"] == "repositories"
+                    assert call("repositories")["repositories"] == []
+                    assert call("find", query="pull_request_read")["tools"] == []
+                assert available["deferred"] and set(available["tools"]) == names
+                assert call("read_conversation") == {"failure": "denied"}
+                assert call("thread_search", query="author") == {"failure": "denied"}
+                assert call("find", query="read_conversation")["tools"][0]["name"] == "read_conversation"
+                assert call("read_conversation")["threadId"] == "author"
                 assert call("deliver") == {"failure": "denied"}
                 assert call("find", query="task_cancel")["tools"] == []
                 entry, = call("find", query="deliver")["tools"]
@@ -171,6 +181,226 @@ for line in sys.stdin:
             original = tracked.read_text()
             tracked.write_text(text.removeprefix("edit tracked "))
             finish(original)
+        elif text.startswith("attachment display fixture"):
+            assert "raw attachment fixture contents" in text
+            finish("Attachment received")
+        elif text == "report checkout":
+            finish(json.dumps({"cwd": str(Path.cwd()), "status": call("worktree_status")}))
+        elif text.startswith("workspace setup rejection "):
+            linked = json.loads(text.removeprefix("workspace setup rejection "))
+            result = call("thread_launch", title="Linked checkout", clientRequestId="linked",
+                workspaceStrategy={"type": "existing_worktree", "worktreePath": linked},
+                prompt="report checkout")
+            assert result["code"] == "invalid" and "setup must succeed" in result["detail"], result
+            finish("Setup blocked the launch")
+        elif text == "revoke workspace launch":
+            result = call("thread_launch", title="Revoked worktree", clientRequestId="revoked",
+                workspaceStrategy={"type": "worktree", "baseRef": "main", "branch": "revoked-worktree"},
+                prompt="report checkout")
+            assert result["code"] == "forbidden", result
+            finish("Launch revoked before acceptance")
+        elif text.startswith("workspace tools "):
+            args = json.loads(text.removeprefix("workspace tools "))
+            assert {"project_read", "worktree_status", "worktree_list", "project_refs", "thread_launch"} <= {
+                tool["name"] for tool in tools}
+            project = call("project_read")
+            assert project["root"] == str(Path.cwd())
+            assert project["repositoryKind"] == "git"
+            assert project["defaultBranch"] == "main"
+            status = call("worktree_status")
+            assert status["checkoutKind"] == "root" and status["state"] == "available"
+            page = call("worktree_list", limit=1)
+            assert page["nextCursor"]
+            second = call("worktree_list", cursor=page["nextCursor"])
+            checkouts = page["worktrees"] + second["worktrees"]
+            assert len(checkouts) == 3 and any(entry["isCurrent"] for entry in checkouts)
+            stale, = [entry for entry in checkouts if entry["path"] == args["stale"]]
+            assert stale["prunable"] and stale["path"] != args["foreign"]
+            stale_ref, = call("project_refs", kind="local", query="stale-checkout")["refs"]
+            assert stale_ref["checkoutPath"] is None
+            linked, = [entry for entry in checkouts if not entry["isRoot"] and not entry["prunable"]]
+            assert linked["path"] == args["linked"] and linked["branch"] is None
+            assert call("worktree_list", cursor=page["nextCursor"], query="different")["code"] == "invalid"
+            refs = call("project_refs", kind="local", query="launch-base")["refs"]
+            assert [ref["name"] for ref in refs] == ["refs/heads/launch-base"]
+            remote_refs = call("project_refs", kind="remote")["refs"]
+            assert [ref["name"] for ref in remote_refs] == ["refs/remotes/origin/main"]
+            assert project["defaultRemote"] == "origin"
+            assert status["startFromOrigin"]
+            def start(key, title, strategy, **kw):
+                return call("thread_launch", title=title, workspaceStrategy=strategy,
+                            clientRequestId=key, **kw)
+            root = start("root", "Workspace root", {"type": "root"})
+            assert root["checkoutPath"] == str(Path.cwd()) and root["runId"] is None
+            assert root["sharedCheckout"]
+            linked = start("linked", "Linked checkout", {
+                "type": "existing_worktree", "worktreePath": args["linked"]}, prompt="report checkout")
+            assert "checkoutPath" in linked, linked
+            assert linked["checkoutPath"] == args["linked"] and linked["branch"] is None
+            for path in (args["foreign"], args["stale"]):
+                assert start("outside", "Outside", {"type": "existing_worktree",
+                             "worktreePath": path})["code"] == "forbidden"
+            assert start("bad", "Unsupported expression", {"type": "worktree",
+                         "baseRef": "main~1"})["code"] == "invalid"
+            assert start("wrong-instance", "Wrong instance", {"type": "root"},
+                         target={"providerInstanceId": "codex"})["code"] == "forbidden"
+            assert start("taken", "Existing branch", {
+                "type": "worktree", "baseRef": "launch-base",
+                "branch": "main"},
+                prompt="report checkout")["code"] == "invalid"
+            strategy = {"type": "worktree", "branch": "agent-checkout"}
+            def new_worktree():
+                return start("managed", "Managed checkout", strategy, prompt="report checkout")
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                calls = [pool.submit(new_worktree) for _ in range(2)]
+                managed, retry = [request.result() for request in calls]
+            assert managed == retry and managed["baseCommit"] == remote_refs[0]["commit"]
+            assert managed["branch"] == "agent-checkout" and managed["projectId"] == project["projectId"]
+            assert start("managed", "Different", strategy)["code"] == "conflict"
+            for launched in [linked, managed]:
+                target = {"threadId": launched["threadId"]}
+                assert call("thread_wait", **target, runId=launched["runId"], timeoutMs=4000)["status"] == "completed"
+                reply = json.loads(call("thread_read", **target)["messages"][0]["message"]["text"])
+                assert reply["cwd"] == launched["checkoutPath"]
+                assert reply["status"]["projectId"] == project["projectId"]
+            assert call("worktree_status")["checkoutPath"] == str(Path.cwd())
+            finish(json.dumps(managed))
+        elif text == "retry workspace tools":
+            finish(json.dumps(call("thread_launch", title="Managed checkout", clientRequestId="managed",
+                workspaceStrategy={"type": "worktree", "branch": "agent-checkout"},
+                prompt="report checkout")))
+        elif text.startswith("git hosting tools "):
+            args = json.loads(text.removeprefix("git hosting tools "))
+            base = {"bindingId": args["base"]}
+            assert call("repository_list")["repositories"] == [
+                {"bindingId": args["base"], "driver": "GitHub", "repository": "acme/sdk"},
+                {"bindingId": args["fork"], "driver": "GitHub", "repository": "fork/sdk"}]
+            assert call("pull_request_read", number=7)["code"] == "invalid"
+            assert call("pull_request_read", number=7, bindingId=args["outside"])["code"] == "forbidden"
+            assert call("pull_request_read", number=7, bindingId="made-up")["code"] == "forbidden"
+            pr = call("pull_request_read", number=7, **base)["pullRequest"]
+            assert pr["state"] == "merged" and pr["headRepository"] == "fork/sdk"
+            assert pr["bodyTruncated"] and len(pr["body"].encode()) <= 8192
+            assert call("pull_request_read", number=8, **base)["code"] == "not_found"
+            assert call("pull_request_read", number=13, **base)["code"] == "not_found"
+            closed = call("pull_request_read", number=9, **base)["pullRequest"]
+            assert closed["state"] == "closed" and closed["reviewDecision"] is None
+            prs = call("pull_request_list", headBranch="topic", **base)["pullRequests"]
+            assert [item["headRepository"] for item in prs] == ["fork/sdk", "other/sdk"]
+            owned = call("pull_request_list", headOwner="fork", **base)["pullRequests"]
+            assert [item["headRepository"] for item in owned] == ["fork/sdk"]
+            assert [pr["number"] for pr in call("pull_request_list", state="merged", **base)["pullRequests"]] == [7]
+            assert [pr["number"] for pr in call("pull_request_list", state="closed", **base)["pullRequests"]] == [9]
+            checks = call("pull_request_checks", number=7, expectedHeadCommit=pr["headCommit"], limit=1, **base)
+            assert checks["availability"] == "available" and checks["checks"][0]["state"] == "successful", checks
+            tail = call("pull_request_checks", number=7, cursor=checks["nextCursor"], **base)
+            assert tail["checks"][0]["state"] == "pending"
+            assert call("pull_request_checks", number=7, expectedHeadCommit="b" * 40, **base)["code"] == "conflict"
+            assert call("pull_request_checks", number=9, **base)["reason"] == "fork_binding_required"
+            empty = call("pull_request_checks", number=10, **base)
+            assert empty["availability"] == "available" and empty["checks"] == []
+            assert call("issue_read", number=7, **base)["code"] == "not_found"
+            assert call("issue_read", number=12, **base)["issue"]["labels"] == ["bug"]
+            page = call("issue_list", limit=1, **base)
+            assert page["issues"] == [] and page["nextCursor"]
+            assert call("issue_list", cursor=page["nextCursor"], state="closed", **base)["code"] == "invalid"
+            assert call("issue_list", cursor=page["nextCursor"], **base)["issues"][0]["number"] == 12
+            assert call("issue_read", number=20, **base)["code"] == "repository_rate_limited"
+            assert call("issue_read", number=23, **base)["code"] == "repository_rate_limited"
+            assert call("issue_read", number=21, **base)["code"] == "integration"
+            finish("Verified Git hosting tools")
+        elif text == "git hosting login required":
+            assert call("pull_request_read", number=7)["code"] == "login_required"
+            finish("Repository login required")
+        elif text.startswith("revoke git hosting "):
+            binding = text.removeprefix("revoke git hosting ")
+            assert call("issue_read", number=22, bindingId=binding)["code"] == "forbidden"
+            finish("Repository access revoked")
+        elif text.startswith("manage conversations "):
+            outside = text.removeprefix("manage conversations ")
+            assert {"thread_read", "thread_search", "thread_wait", "thread_update"} <= {
+                t["name"] for t in tools}
+            assert call("thread_read", threadId=outside)["code"] == "forbidden"
+            assert call("thread_wait", threadId=outside)["code"] == "forbidden"
+            assert all(hit["threadId"] != outside
+                       for hit in call("thread_search", query="private project marker")["matches"])
+            assert call("thread_search", query=" ")["code"] == "invalid"
+            initial = call("thread_read")
+            own = initial["threadId"]
+            attached, = [item for item in initial["messages"] if "files" in item]
+            assert attached["files"]["names"] == ["inventory.txt"]
+            assert attached["message"]["text"] == "attachment display fixture"
+            assert call("thread_read", messageId=attached["message"]["id"])["text"] == "attachment display fixture"
+            assert call("thread_search", query="raw attachment fixture contents")["matches"] == []
+            assert call("thread_wait", threadId=own)["code"] == "invalid"
+            rename = dict(action="rename", title="Conversation manager",
+                          expectedRevision=initial["titleRevision"], clientRequestId="rename-1")
+            renamed = call("thread_update", **rename)
+            assert renamed["titleRevision"] > initial["titleRevision"]
+            assert call("thread_update", **rename) == renamed
+            assert call("thread_update", **{**rename, "title": "Other title"})["code"] == "conflict"
+            assert call("thread_update", **{**rename, "clientRequestId": "stale"})["code"] == "conflict"
+            peers = call("create_threads", clientRequestId="management-peers", threads=[
+                {"title": "Inventory review", "prompt": "conversation payload"},
+                {"title": "Idle review"},
+                {"title": "Held review", "prompt": "held review"},
+            ])["threads"]
+            peer, idle, held = peers
+            target = {"threadId": peer["threadId"]}
+            assert call("thread_wait", threadId=idle["threadId"])["outcome"] == "idle"
+            held_target = {"threadId": held["threadId"]}
+            assert call("thread_wait", **held_target, timeoutMs=4000)["outcome"] == "needs_input"
+            queued = deliver(held["threadId"], "queue-behind-held", "queued follow-up")
+            assert call("thread_wait", **held_target, runId=queued["runId"], timeoutMs=0)["outcome"] == "timed_out"
+            assert call("thread_wait", **held_target, runId=held["runId"])["outcome"] == "needs_input"
+            assert call("thread_update", threadId=idle["threadId"], **rename)["code"] == "forbidden"
+            assert call("thread_wait", **target, runId=peer["runId"], timeoutMs=4000)["status"] == "completed"
+            hit, = call("thread_search", query="INVENTORY")["matches"]
+            assert hit == {**target, "title": "Inventory review", "source": "title"}
+            assert call("thread_search", query=" INVENTORY ")["matches"] == []
+            assert call("thread_search", query="review")["matches"][0]["threadId"] == held["threadId"]
+            assert any(hit["threadId"] == peer["threadId"] and hit["source"] != "title"
+                       for hit in call("thread_search", query="conversation payload")["matches"])
+            latest = call("thread_read", **target, limit=1)
+            message = latest["messages"][0]["message"]
+            assert message["role"] == "assistant"
+            assert call("thread_read", **target, messageId=message["id"])["text"] == "Received conversation payload"
+            assert call("thread_read", messageId=message["id"])["code"] == "not_found"
+            assert call("thread_read", **target, cursor=latest["nextCursor"], view="activity")["code"] == "invalid"
+            older = call("thread_read", **target, cursor=latest["nextCursor"])
+            assert older["messages"][0]["message"]["role"] == "user"
+            assert call("thread_read", **target, view="activity")["activity"][0]["run_id"] == peer["runId"]
+            long_text = "🧪" * 2300
+            new = deliver(peer["threadId"], "long-payload", long_text)
+            assert call("thread_wait", **target, runId=new["runId"], timeoutMs=4000)["outcome"] == "terminal"
+            assert call("thread_read", **target, cursor=latest["nextCursor"])["code"] == "history_changed"
+            item = call("thread_read", **target, limit=1)["messages"][0]
+            assert item["truncated"]
+            message_id = item["message"]["id"]
+            body = call("thread_read", **target, messageId=message_id)
+            assert body["nextTextOffset"] <= 8192
+            tail = call("thread_read", **target, messageId=message_id, textOffset=body["nextTextOffset"])
+            assert body["text"] + tail["text"] == "Received " + long_text
+            assert call("thread_read", **target, messageId=message_id, textOffset=10)["code"] == "invalid"
+            seen = []
+            cursor = None
+            for _ in range(10):
+                result = mcp("tools/call", {"name": "thread_read", "arguments": {
+                    **target, "view": "activity", "limit": 1, "cursor": cursor}})
+                assert len(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()) <= 65536
+                page = result["result"]["structuredContent"]
+                seen.extend(item["id"] for run in page["activity"] for item in run["items"])
+                cursor = page["nextCursor"]
+                if cursor is None:
+                    break
+            assert seen == [f"big-{i}" for i in reversed(range(64))] + ["inventory"], seen
+            child = delegate("immediate review", "management-child")
+            child_target = {"threadId": child["childThreadId"]}
+            assert call("thread_wait", **child_target, timeoutMs=4000)["outcome"] == "terminal"
+            assert call("thread_read", **child_target)["messages"]
+            assert all(hit["threadId"] != child["childThreadId"]
+                       for hit in call("thread_search", query="Reviewer")["matches"])
+            finish("Managed conversations")
         elif text.startswith("create peers "):
             assert "create_threads" in {t["name"] for t in tools}
             args = json.loads(text.removeprefix("create peers "))
@@ -309,13 +539,26 @@ for line in sys.stdin:
         elif text.startswith("Peer message from Huggler "):
             attribution, message = text.split("\n\n", 1)
             sender = json.loads(attribution.removeprefix("Peer message from Huggler "))["thread_id"]
-            if message == "read batch marker":
+            if message == "conversation payload":
+                emit(method="session/update", params={"sessionId": session, "update": {
+                    "sessionUpdate": "tool_call", "toolCallId": "inventory",
+                    "title": "Read inventory", "kind": "read", "status": "completed"
+                }})
+                finish("Received " + message)
+            elif message.startswith("🧪"):
+                for i in range(64):
+                    emit(method="session/update", params={"sessionId": session, "update": {
+                        "sessionUpdate": "tool_call", "toolCallId": f"big-{i}",
+                        "title": '"' * 512, "kind": "read", "status": "completed"
+                    }})
+                finish("Received " + message)
+            elif message == "read batch marker":
                 finish(Path("batch-marker").read_text())
             elif message.startswith("nested "):
                 label = message.split()[-1]
                 delegate("report " + label, label)
                 hold()
-            elif message in ("interrupt this review", "second review"):
+            elif message in ("interrupt this review", "second review", "held review"):
                 hold()
             elif message.startswith("Review 2+2."):
                 approve_mcp("thread_send")
@@ -340,7 +583,7 @@ for line in sys.stdin:
         if text.startswith("Peer message from Huggler "):
             if message == "interrupt this review":
                 emit(id=prompt_id, result={"stopReason": "cancelled"})
-            elif message == "second review":
+            elif message in ("second review", "held review"):
                 finish("Second finding")
             elif message.startswith("nested "):
                 finish("Waiting for nested review")

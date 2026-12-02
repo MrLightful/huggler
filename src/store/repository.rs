@@ -38,6 +38,18 @@ impl Database {
             repository: repository.into(),
         })
     }
+    pub(crate) fn repository_bindings(&self, project: &ProjectId) -> Result<Vec<Binding>> {
+        let mut statement = self.db.prepare_cached(
+            "SELECT id FROM repository_binding WHERE project=? ORDER BY repository, id",
+        )?;
+        let ids = statement
+            .query_map([&project.0], |row| row.get(0).map(RepositoryBindingId))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        ids.into_iter()
+            .map(|id| self.repository_binding(project, &id))
+            .collect()
+    }
+
     pub fn repository_binding(
         &self,
         project: &ProjectId,

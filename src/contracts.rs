@@ -42,6 +42,7 @@ id!(RequestId);
 id!(NativeThreadId);
 id!(NativeTurnId);
 id!(ProviderInstanceId);
+id!(GitCommit);
 id!(UsageLimitBucketId);
 id!(UsageLimitWindowId);
 
@@ -996,6 +997,9 @@ pub enum Error {
         original_thread: ThreadId,
         requested_thread: ThreadId,
     },
+    #[error("conversation rename conflict: {0}")]
+    #[serde(rename = "conflict")]
+    RenameConflict(String),
     #[error("event cursor expired; read a fresh snapshot")]
     CursorExpired,
     #[error("history changed; restart paging from the newest page")]
@@ -1008,6 +1012,11 @@ pub enum Error {
     Invalid(String),
     #[error("host integration: {0}")]
     Integration(String),
+    #[error("repository service rate limited the request")]
+    RepositoryRateLimited,
+    #[error("pull request head changed to {0}")]
+    #[serde(rename = "conflict")]
+    RepositoryHeadChanged(GitCommit),
     #[error("unsupported operation: {0}")]
     Unsupported(String),
     #[error("unsupported state schema version {0}")]
