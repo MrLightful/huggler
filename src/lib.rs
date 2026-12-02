@@ -26,6 +26,10 @@ pub use providers::probe::{
     McpServerState, McpServerStatus, ModelDetails, ProviderReport, ProviderSkill,
 };
 pub use providers::registry::ProviderInstance;
+pub use providers::usage_limits::{
+    ProviderUsageLimits, UsageBudgetCoverage, UsageBudgetScope, UsageCredits, UsageLimitBucket,
+    UsageLimitWindow, UsageSpendLimit,
+};
 pub use runtime::{Huggler, HugglerOptions, Subscription};
 
 #[cfg(feature = "application")]

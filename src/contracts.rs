@@ -42,6 +42,8 @@ id!(RequestId);
 id!(NativeThreadId);
 id!(NativeTurnId);
 id!(ProviderInstanceId);
+id!(UsageLimitBucketId);
+id!(UsageLimitWindowId);
 
 impl ProviderInstanceId {
     pub fn as_str(&self) -> &str {

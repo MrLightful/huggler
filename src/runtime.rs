@@ -805,6 +805,20 @@ impl Huggler {
         .await
     }
 
+    /// Read a configured provider's current account or workspace quotas without submitting a prompt.
+    /// Returns None for unsupported adapters, unavailable endpoints, or missing workspace quotas.
+    /// Authentication, transport and protocol failures are returned as errors.
+    pub async fn read_provider_usage_limits(
+        &self,
+        id: &str,
+        cwd: impl AsRef<Path>,
+    ) -> Result<Option<crate::ProviderUsageLimits>> {
+        self.discover_provider(id, cwd.as_ref(), async |instance, output, cwd| {
+            crate::providers::usage_limits::read(&instance, &output, &cwd).await
+        })
+        .await
+    }
+
     /// Read the selected Codex instance’s user-level MCP settings without starting a thread.
     /// Returns None when the provider does not expose these settings.
     pub async fn read_mcp_settings(

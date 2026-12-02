@@ -299,6 +299,109 @@ async fn queued_codex_turns_keep_the_model_options_selected_when_enqueued() {
 }
 
 #[tokio::test]
+async fn codex_reads_account_usage_without_a_thread_or_turn() {
+    let (temp, root) = checkout();
+    let mut options = HugglerOptions::new(temp.path().join("state"));
+    options.codex.executable =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/context-provider.py");
+    let rt = Huggler::open(options).await.unwrap();
+    let fixture = root.join("account-rate-limits.json");
+    fs::write(
+        &fixture,
+        r#"{
+        "ordinaryUsageAllowed": false,
+        "rateLimitResetCredits": {"availableCount": 2},
+        "rateLimits": {
+            "primary": {"usedPercent": 25, "windowDurationMins": 300, "resetsAt": 1800000000},
+            "secondary": {"usedPercent": 0},
+            "credits": {"hasCredits": true, "unlimited": false, "balance": "1.50"},
+            "planType": "plus"
+        }
+    }"#,
+    )
+    .unwrap();
+    let read = || rt.read_provider_usage_limits("codex", &root);
+    let legacy = read().await.unwrap().unwrap();
+    assert_eq!(legacy.ordinary_usage_allowed, Some(false));
+    assert_eq!(legacy.available_reset_credits, Some(2));
+    let bucket = &legacy.buckets[0];
+    assert_eq!(bucket.id.0, "codex");
+    assert_eq!(bucket.plan_type.as_deref(), Some("plus"));
+    assert_eq!(
+        bucket.credits.as_ref().unwrap().balance.as_deref(),
+        Some("1.50")
+    );
+    assert_eq!(bucket.windows[0].resets_at_ms, Some(1_800_000_000_000));
+    assert_eq!(bucket.windows[0].duration_minutes, Some(300));
+    assert_eq!(bucket.windows[1].used_percent, 0.0);
+    assert_eq!(bucket.windows[1].resets_at_ms, None);
+
+    fs::write(
+        &fixture,
+        r#"{
+        "rateLimits": {"limitId": "codex", "primary": {"usedPercent": 10}},
+        "rateLimitsByLimitId": {
+            "codex": {"primary": {"usedPercent": 20}},
+            "extra": {"limitName": "Extra", "normalModelSlug": "extra-model", "spendControlReached": true,
+                      "individualLimit": {"limit": "20.00", "used": "20.00", "remainingPercent": 0,
+                                          "resetsAt": 1800000000}}
+        }
+    }"#,
+    )
+    .unwrap();
+    let buckets = read().await.unwrap().unwrap().buckets;
+    assert_eq!(buckets.len(), 2);
+    assert_eq!(buckets[0].windows[0].used_percent, 20.0);
+    assert_eq!(buckets[1].id.0, "extra");
+    assert_eq!(buckets[1].normal_model_slug.as_deref(), Some("extra-model"));
+    assert_eq!(buckets[1].spend_control_reached, Some(true));
+    assert!(buckets[1].windows.is_empty());
+    let spend = buckets[1].individual_spend_limit.as_ref().unwrap();
+    assert_eq!(spend.limit, "20.00");
+    assert_eq!(spend.remaining_percent, 0);
+    assert_eq!(spend.resets_at_ms, Some(1_800_000_000_000));
+
+    fs::write(
+        &fixture,
+        r#"{"error":{"code":-32600,"message":"Login required"}}"#,
+    )
+    .unwrap();
+    assert!(
+        matches!(read().await, Err(Error::Provider(message)) if message.contains("Login required"))
+    );
+    fs::write(&fixture, r#"{"rateLimits":{"primary":{}}}"#).unwrap();
+    assert!(
+        matches!(read().await, Err(Error::Provider(message)) if message.contains("invalid account/rateLimits/read response"))
+    );
+    fs::remove_file(fixture).unwrap();
+    assert!(read().await.unwrap().is_none());
+    assert!(
+        rt.read_provider_usage_limits("claudeAgent", &root)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let calls = fs::read_to_string(root.join("frames.ndjson")).unwrap();
+    let methods = calls
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["method"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        methods,
+        ["initialize", "initialized", "account/rateLimits/read"].repeat(5)
+    );
+    assert!(rt.threads().unwrap().is_empty());
+    assert!(rt.provider_usage().unwrap().is_empty());
+    rt.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn codex_discovers_mcp_status_across_pages_without_a_turn() {
     use McpServerState::*;
     let (temp, root) = checkout();
@@ -1009,6 +1112,82 @@ async fn interrupt_held(
         .unwrap();
     assert_eq!(run.status, RunStatus::Interrupted, "{run:?}");
     id
+}
+
+#[tokio::test]
+async fn opencode_reads_workspace_usage_without_a_session() {
+    for managed in [true, false] {
+        let (dir, root) = checkout();
+        fs::write(root.join("record-usage-probe"), "").unwrap();
+        let mut options = HugglerOptions::new(dir.path().join("state"));
+        let mut instance = peer(dir.path(), "open2", Provider::OpenCode);
+        let _external = (!managed).then(|| external(&mut instance, &root, false));
+        options.instances.push(instance);
+        let rt = Huggler::open(options).await.unwrap();
+        let read = || rt.read_provider_usage_limits("open2", &root);
+        assert!(read().await.unwrap().is_none());
+
+        let fixture = root.join("workspace-usage.json");
+        for body in [r#"{"data": null}"#, r#"{"data":{"budgets":[]}}"#] {
+            fs::write(&fixture, body).unwrap();
+            assert!(read().await.unwrap().is_none());
+        }
+        for body in ["{}", r#"{"data":{"budgets":"invalid"}}"#] {
+            fs::write(&fixture, body).unwrap();
+            assert!(
+                matches!(read().await, Err(Error::Provider(message)) if message.contains("invalid usage limits response"))
+            );
+        }
+        fs::write(
+            &fixture,
+            r#"{"data": {
+            "go": {
+                "rolling":{"percent":25.5,"limited":false,"resetsAt":1800000000000},
+                "weekly":{"percent":99,"limited":true,"resetsAt":1800000000000},
+                "monthly":{"percent":0,"limited":false,"resetsAt":1800000000000}
+            },
+            "budgets":[
+                {"id":"team","limit":10,"spent":3,"resetsAt":1800000000000,"per":"set",
+                 "scope":"combined","coverage":"all","shared":true},
+                {"id":"model","limit":10,"spent":11,"resetsAt":1800000000000,"per":"model",
+                 "scope":"each","coverage":"models","shared":false,
+                 "models":[{"providerID":"example","modelID":"one","spent":11}]},
+                {"id":"all-models","limit":10,"spent":9,"resetsAt":1800000000000,"per":"model",
+                 "scope":"each","coverage":"all","shared":false,
+                 "models":[{"providerID":"example","modelID":"two","spent":2}]}
+            ]
+        }}"#,
+        )
+        .unwrap();
+        let buckets = read().await.unwrap().unwrap().buckets;
+        assert_eq!(buckets.len(), 4);
+        assert_eq!(buckets[0].id.0, "go");
+        assert_eq!(buckets[0].windows[0].used_percent, 25.5);
+        assert_eq!(buckets[0].windows[0].resets_at_ms, Some(1_800_000_000_000));
+        assert_eq!(buckets[0].windows[1].used_percent, 99.0);
+        assert_eq!(buckets[0].windows[1].limited, Some(true));
+        assert_eq!(buckets[1].id.0, "budget_team");
+        assert_eq!(buckets[1].windows[0].used_percent, 30.0);
+        assert_eq!(buckets[1].budget_scope, Some(UsageBudgetScope::Shared));
+        assert_eq!(buckets[1].budget_coverage, Some(UsageBudgetCoverage::All));
+        assert_eq!(buckets[2].budget_scope, Some(UsageBudgetScope::Individual));
+        assert_eq!(
+            buckets[2].budget_coverage,
+            Some(UsageBudgetCoverage::Models)
+        );
+        assert_eq!(buckets[2].windows[0].model_ids, ["example/one"]);
+        assert!((buckets[2].windows[0].used_percent - 110.0).abs() < 1e-9);
+        assert_eq!(buckets[3].windows[0].id.0, "most_used_model");
+        assert_eq!(buckets[3].windows[0].used_percent, 90.0);
+        assert!(buckets[3].windows[0].model_ids.is_empty());
+        let calls = fs::read_to_string(root.join("usage-probe-requests")).unwrap();
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            ["GET /api/info", "GET /api/experimental/usage/limits"].repeat(6)
+        );
+        assert!(rt.threads().unwrap().is_empty());
+        rt.close().await.unwrap();
+    }
 }
 
 #[tokio::test]

@@ -281,19 +281,11 @@ pub(crate) async fn list_skills(
         return Ok(None);
     }
     let (mut rpc, _) = open_codex_probe(instance, output, cwd).await?;
-    let frame = rpc
-        .request_frame(2, "skills/list", json!({"cwds":[cwd]}))
-        .await?;
-    let result = if frame["error"]["code"] == -32601 {
-        None
-    } else if let Some(error) = frame.get("error") {
-        return Err(protocol(format!(
-            "skills/list: {}",
-            error["message"].as_str().unwrap_or("request failed")
-        )));
-    } else {
-        Some(codex_skills(&frame["result"], cwd)?)
-    };
+    let result = rpc
+        .request_optional(2, "skills/list", json!({"cwds":[cwd]}))
+        .await?
+        .map(|result| codex_skills(&result, cwd))
+        .transpose()?;
     rpc.finish(Ok(())).await?;
     Ok(result)
 }

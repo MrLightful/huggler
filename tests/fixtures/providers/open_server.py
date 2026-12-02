@@ -52,12 +52,20 @@ class Peer(BaseHTTPRequestHandler):
         if password and self.headers.get("Authorization") != auth:
             return self.reply({}, 401)
 
+        if Path("record-usage-probe").exists():
+            with Path("usage-probe-requests").open("a") as log:
+                print(f"{method} {route}", file=log)
+
         if route == "/api/info":
             return self.reply({"version": version, "pid": os.getpid(), "urls": [], "paths": {"tmp": "/tmp"}} if v2 else {}, 200 if v2 else 404)
         if not route.startswith("/api/"):
             assert query == {"directory": [os.getcwd()]}
         if route in ("/api/model", "/api/experimental/mcp/huggler"):
             assert query == {"location[directory]": [os.getcwd()]}
+        if route == "/api/experimental/usage/limits" and v2:
+            assert method == "GET" and query == {"location[directory]": [os.getcwd()]}
+            snapshot = Path("workspace-usage.json")
+            return self.reply(json.loads(snapshot.read_text())) if snapshot.exists() else self.reply({}, 404)
         if route == "/global/health" and not v2:
             return self.reply({"version": version, "healthy": True})
         if route == ("/api/model" if v2 else "/provider"):

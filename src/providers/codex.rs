@@ -3,6 +3,7 @@ mod children;
 pub mod mcp_settings;
 pub(super) mod mcp_status;
 mod text_generation;
+pub(super) mod usage_limits;
 use super::registry::ProviderInstance;
 use super::{
     ChildInterrupt, CommandFrame, Control, Permissions, RunStop, Turn, Update,
