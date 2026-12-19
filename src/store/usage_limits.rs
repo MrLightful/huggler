@@ -41,13 +41,14 @@ impl Database {
                 tx.query_row("SELECT model FROM thread WHERE id=?", [&thread.0], |r| {
                     r.get(0)
                 })?;
-            let (next, _, _, _) = start_message(
+            // Manual compaction can occupy the thread while a recovery timer expires.
+            let (next, _, _, delivery) = start_message(
                 &tx,
                 &thread,
                 self.output.text.resume_after_limit(),
                 model,
                 None,
-                false,
+                true,
             )?;
             tx.execute(
                 "UPDATE turn_effect SET plan_mode=? WHERE run_id=?",
@@ -61,12 +62,82 @@ impl Database {
                     run_id: next.clone(),
                 },
             )?;
-            jobs.push((thread, next));
+            if delivery == PeerDelivery::Started {
+                jobs.push((thread, next));
+            }
         }
         let delay = tx.query_row("SELECT min(reset_at)-? FROM usage_recovery", [now], |r| {
             r.get::<_, Option<i64>>(0)
         })?;
         tx.commit()?;
         Ok((delay.map(i64::unsigned_abs), jobs))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_recovery_waits_for_manual_compaction() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Database::open(dir.path())?;
+        let project = db.project(dir.path())?;
+        let thread = ThreadId("conversation".into());
+        let command = |id: &str, action| Command {
+            id: CommandId(id.into()),
+            thread_id: thread.clone(),
+            action,
+        };
+        db.dispatch(&command(
+            "launch",
+            Action::Launch {
+                project: project.id,
+                name: "Conversation".into(),
+                model: None,
+            },
+        ))?;
+        let original = db
+            .dispatch(&command(
+                "send",
+                Action::Send {
+                    text: "Seed".into(),
+                },
+            ))?
+            .0
+            .run_id
+            .unwrap();
+        db.claim(&original)?;
+        db.update(
+            &thread,
+            &original,
+            Update::Bound(NativeThreadId("native".into())),
+        )?;
+        db.update(&thread, &original, Update::Started(None))?;
+        let reset_at = db.db.query_row("SELECT unixepoch()+60", [], |r| r.get(0))?;
+        db.finish(
+            &thread,
+            &original,
+            Err(Error::UsageLimit {
+                message: "Limited".into(),
+                reset_at: Some(reset_at),
+            }),
+            false,
+        )?;
+
+        let compact = db
+            .dispatch(&command("compact", Action::Compact))?
+            .0
+            .run_id
+            .unwrap();
+        db.db
+            .execute("UPDATE usage_recovery SET reset_at=unixepoch()", [])?;
+        assert!(db.resume_limited()?.1.is_empty());
+        let detail = db.detail(&thread, None, "", 10)?;
+        assert_eq!(detail.foreground_run.unwrap().id, compact);
+        assert_eq!(detail.queued_count, 1);
+        db.finish(&thread, &compact, Ok(()), false)?;
+        assert_eq!(db.ready_jobs()?.len(), 1);
+        Ok(())
     }
 }

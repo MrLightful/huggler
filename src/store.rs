@@ -186,6 +186,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/049.sql"),
     include_str!("../migrations/050.sql"),
     include_str!("../migrations/051.sql"),
+    include_str!("../migrations/052.sql"),
 ];
 
 const RUN_FIELDS: &str = "id, ordinal, status, native_turn, error, queue_held, delivery_slot, usage_limit_reset_at, prompt_suggestion, started_at_ms";
@@ -373,18 +374,7 @@ fn start_message(
     if text.trim().is_empty() {
         return Err(Error::Invalid("empty message".into()));
     }
-    if tx
-        .prepare(
-            "SELECT 1 FROM thread t JOIN project p ON p.id=t.project
-         JOIN project checkout ON checkout.root=coalesce(t.worktree_path,p.root)
-         JOIN workspace_setup s ON s.project=checkout.id WHERE t.id=? AND s.state!='ready'",
-        )?
-        .exists([&thread.0])?
-    {
-        return Err(Error::Invalid(
-            "workspace setup must succeed before starting a run".into(),
-        ));
-    }
+    check_workspace_setup(tx, thread)?;
     let (busy, held): (bool, bool) = tx.query_row(
         "SELECT count(*) FILTER (WHERE queue_held=0)>0, count(*) FILTER (WHERE queue_held=1)>0
          FROM run WHERE thread_id=? AND status IN ('starting','running','waiting','queued')",
@@ -424,6 +414,63 @@ fn start_message(
     )?;
     events.extend([started, seq]);
     Ok((id, msg, events, delivery))
+}
+
+fn check_workspace_setup(tx: &Transaction, thread: &ThreadId) -> Result<()> {
+    if tx
+        .prepare(
+            "SELECT 1 FROM thread t JOIN project p ON p.id=t.project
+         JOIN project checkout ON checkout.root=coalesce(t.worktree_path,p.root)
+         JOIN workspace_setup s ON s.project=checkout.id WHERE t.id=? AND s.state!='ready'",
+        )?
+        .exists([&thread.0])?
+    {
+        return Err(Error::Invalid(
+            "workspace setup must succeed before starting a run".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn start_compaction(tx: &Transaction, thread: &ThreadId) -> Result<RunId> {
+    let (provider, native_thread, busy): (String, Option<String>, bool) = tx.query_row(
+        "SELECT provider,native_thread,EXISTS(
+             SELECT 1 FROM run WHERE thread_id=t.id AND status IN ('starting','running','waiting','queued')
+             UNION ALL
+             SELECT 1 FROM native_child c JOIN run r ON r.id=c.run_id WHERE r.thread_id=t.id AND c.active
+         ) FROM thread t WHERE id=?",
+        [&thread.0],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    if provider != "codex" {
+        return Err(Error::Unsupported(
+            "manual compaction requires Codex app-server".into(),
+        ));
+    }
+    if busy {
+        return Err(Error::Busy);
+    }
+    if native_thread.is_none() {
+        return Err(Error::Invalid(
+            "manual compaction requires an existing native Codex session".into(),
+        ));
+    }
+    check_workspace_setup(tx, thread)?;
+    #[cfg(feature = "application")]
+    workspaces::restore_thread_checkout(tx, thread)?;
+    let id = RunId(new_id());
+    tx.execute(
+        "INSERT INTO run(id,thread_id,status,ordinal,started_at_ms)
+         SELECT ?1,?2,'starting',coalesce(max(ordinal),0)+1,CAST(unixepoch('subsec')*1000 AS INTEGER)
+         FROM run WHERE thread_id=?2",
+        params![id.0, thread.0],
+    )?;
+    tx.execute(
+        "INSERT INTO turn_effect(run_id,model,state,compact)
+         SELECT ?1,model,'pending',1 FROM thread WHERE id=?2",
+        params![id.0, thread.0],
+    )?;
+    Ok(id)
 }
 
 fn start_durable_message(
@@ -988,6 +1035,12 @@ impl Database {
                 receipt.message_id = Some(msg);
                 receipt.event_sequences = events;
             }
+            Action::Compact => {
+                let id = start_compaction(&tx, thread)?;
+                receipt.event_sequences.push(run_event(&tx, thread, &id)?);
+                work.start.push((thread.clone(), id.clone()));
+                receipt.run_id = Some(id);
+            }
             Action::Steer { active, text } => {
                 receipt
                     .event_sequences
@@ -1143,10 +1196,11 @@ impl Database {
             return Err(Error::Interrupted);
         }
         let (mut turn, message, retry_inline, session_reset) = tx.query_row(
-            "SELECT coalesce(t.worktree_path,p.root),t.name,m.text,e.model,t.native_thread,t.provider,m.origin,e.plan_mode,t.provider_instance,m.id,e.model_effort,e.model_service_tier,e.retry_inline_context,t.session_reset>0 FROM run r
+            "SELECT coalesce(t.worktree_path,p.root),t.name,coalesce(m.text,''),e.model,t.native_thread,t.provider,m.origin,e.plan_mode,t.provider_instance,m.id,e.model_effort,e.model_service_tier,e.retry_inline_context,t.session_reset>0,e.compact FROM run r
              JOIN turn_effect e ON e.run_id=r.id
              JOIN thread t ON t.id=r.thread_id JOIN project p ON p.id=t.project
-             JOIN message m ON m.run_id=r.id WHERE r.id=? AND m.role='user'",
+             LEFT JOIN message m ON m.run_id=r.id AND m.role='user'
+             WHERE r.id=? AND (e.compact OR m.id IS NOT NULL)",
             [&id.0],
             |r| {
                 Ok((Turn {
@@ -1156,6 +1210,7 @@ impl Database {
                     sample_suggestion: false,
                     fork: None,
                     plan_mode: r.get(7)?,
+                    compact: r.get(14)?,
                     instance: ProviderInstanceId(r.get(8)?),
                     provider: Provider::from_key(&r.get::<_, String>(5)?)?,
                     agent_tools: None,
@@ -1168,7 +1223,7 @@ impl Database {
                     model: r.get(3)?,
                     model_options: ModelOptions { effort: r.get(10)?, service_tier: r.get(11)? },
                     resume: r.get::<_, Option<String>>(4)?.map(NativeThreadId),
-                }, MessageId(r.get(9)?), r.get::<_, bool>(12)?, r.get::<_, bool>(13)?))
+                }, r.get::<_, Option<String>>(9)?.map(MessageId), r.get::<_, bool>(12)?, r.get::<_, bool>(13)?))
             },
         )?;
         let scope: String = tx
@@ -1197,7 +1252,7 @@ impl Database {
         if let Some(thread) = thread {
             turn.resume = None;
             event(&tx, &thread, Change::SessionReset)?;
-        } else if retry_inline || (!session_reset && turn.resume.is_none()) {
+        } else if !turn.compact && (retry_inline || (!session_reset && turn.resume.is_none())) {
             imports::prepare(&tx, id, &mut turn)?;
             context::prepare(&tx, id, &scope, &mut turn)?;
             if turn.provider == Provider::Codex && !retry_inline {
@@ -1208,7 +1263,7 @@ impl Database {
             }
         }
         #[cfg(feature = "application")]
-        if let Some(context) = tx.query_row(
+        if !turn.compact && let Some(context) = tx.query_row(
             "UPDATE app_context SET claimed_run=?1 WHERE thread=(SELECT thread_id FROM run WHERE id=?1) RETURNING content",
             [&id.0], |r|r.get::<_,String>(0)).optional()? {
             turn.has_app_context = true;
@@ -1226,8 +1281,10 @@ impl Database {
                 turn.instance
             )));
         }
-        turn.files.pending = uploads::load_turn_files(&tx, &message)?;
-        turn.files.directory = self.attachment_dir.join(message.0);
+        if let Some(message) = message {
+            turn.files.pending = uploads::load_turn_files(&tx, &message)?;
+            turn.files.directory = self.attachment_dir.join(message.0);
+        }
         tx.commit()?;
         Ok(turn)
     }

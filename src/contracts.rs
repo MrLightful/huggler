@@ -310,6 +310,8 @@ pub enum Action {
     SendPlan {
         text: String,
     },
+    /// Compact an idle Codex conversation with an existing native session.
+    Compact,
     /// Start immediately when idle, or append to the thread's queue.
     Enqueue {
         text: String,

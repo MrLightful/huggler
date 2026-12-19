@@ -121,6 +121,7 @@ async fn check_stop_and_resume(scenario: &str) -> Result<()> {
             rusqlite::Connection::open(options.state_dir.join(&options.storage.database_path))?
                 .execute_batch(
                     "DROP TABLE workspace_launch;
+                     ALTER TABLE turn_effect DROP COLUMN compact;
                      ALTER TABLE turn_effect DROP COLUMN stop_hold;
                      ALTER TABLE turn_effect DROP COLUMN retry_inline_context;
                      ALTER TABLE turn_effect DROP COLUMN submitted_app_context;
@@ -139,6 +140,23 @@ async fn check_stop_and_resume(scenario: &str) -> Result<()> {
                 )?;
         }
         let runtime = Huggler::open(options).await?;
+        if scenario == "admitted" {
+            let before = runtime.detail(&thread, None, "", 10)?;
+            assert!(
+                before.queue_held && before.queued_count == 1 && before.foreground_run.is_none()
+            );
+            assert!(matches!(
+                runtime.dispatch(Command {
+                    id: CommandId("compact-held".into()),
+                    thread_id: thread.clone(),
+                    action: Action::Compact,
+                }),
+                Err(Error::Busy)
+            ));
+            let after = runtime.detail(&thread, None, "", 10)?;
+            assert!(after.queue_held && after.queued_count == 1 && after.foreground_run.is_none());
+            assert_eq!(after.history.sequence, before.history.sequence);
+        }
         assert!(
             runtime
                 .read(&thread)?

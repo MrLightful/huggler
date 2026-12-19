@@ -4,7 +4,8 @@ pub(super) fn active_codex_turn(tx: &Transaction, thread: &ThreadId) -> Result<O
     Ok(tx
         .query_row(
             "SELECT r.id FROM run r JOIN thread t ON t.id=r.thread_id
-         WHERE t.id=? AND t.provider='codex' AND r.status='running'
+         JOIN turn_effect e ON e.run_id=r.id
+         WHERE t.id=? AND t.provider='codex' AND r.status='running' AND NOT e.compact
          AND r.stop_requested=0 AND r.native_turn IS NOT NULL",
             [&thread.0],
             |r| Ok(RunId(r.get(0)?)),
@@ -33,8 +34,9 @@ pub(super) fn request(
     }
     if tx.execute(
         "INSERT INTO steer(command_id,run_id,text,outcome)
-        SELECT ?1,id,?2,?3 FROM run WHERE id=?4 AND thread_id=?5 AND status='running'
-        AND stop_requested=0 AND native_turn IS NOT NULL",
+        SELECT ?1,id,?2,?3 FROM run JOIN turn_effect e ON e.run_id=run.id
+        WHERE id=?4 AND thread_id=?5 AND status='running'
+        AND NOT e.compact AND stop_requested=0 AND native_turn IS NOT NULL",
         params![
             command.0,
             text,
