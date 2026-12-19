@@ -207,6 +207,11 @@ impl Client {
             }
             if frame["method"] == "account/rateLimits/updated"
                 || frame["method"] == "thread/tokenUsage/updated"
+                || method == "thread/compact/start"
+                    && matches!(
+                        frame["method"].as_str(),
+                        Some("turn/started" | "item/completed" | "turn/completed")
+                    )
                 || method == "turn/start"
                     && matches!(
                         frame["method"].as_str(),
@@ -365,6 +370,75 @@ impl Client {
         }
     }
 
+    async fn compact(
+        &mut self,
+        thread: &str,
+        stop: &mut watch::Receiver<RunStop>,
+        update: &impl Fn(Update) -> Result<()>,
+    ) -> Result<()> {
+        if *stop.borrow() != RunStop::Running {
+            return Err(Error::Interrupted);
+        }
+        self.early.clear();
+        // The response only acknowledges submission. The turn ID arrives in the stream.
+        self.request("thread/compact/start", json!({"threadId":thread}))
+            .await?;
+        let mut native_turn = None;
+        loop {
+            let frame = match self.early.pop_front() {
+                Some(frame) => frame,
+                None => tokio::select! {
+                    _ = stop.wait_for(|state| *state != RunStop::Running) => return Err(Error::Interrupted),
+                    frame = self.read() => frame?,
+                },
+            };
+            if let Some(wire_id) = frame.get("id") {
+                if frame.get("method").is_some() {
+                    self.rpc.write(json!({"id":wire_id,"error":self.rpc.error(-32601, "Host request unsupported during compaction")})).await?;
+                }
+                continue;
+            }
+            let params = &frame["params"];
+            if params["threadId"] != thread {
+                continue;
+            }
+            match frame["method"].as_str() {
+                Some("turn/started") if native_turn.is_none() => {
+                    let id = params["turn"]["id"]
+                        .as_str()
+                        .ok_or_else(|| protocol("missing compaction turn ID"))?;
+                    update(Update::Started(Some(NativeTurnId(id.into()))))?;
+                    native_turn = Some(id.to_owned());
+                }
+                Some("item/completed")
+                    if native_turn
+                        .as_deref()
+                        .is_some_and(|id| params["turnId"] == id)
+                        && params["item"]["type"] == "contextCompaction" =>
+                {
+                    if let Some(activity) = activity_update(&params["item"], true) {
+                        update(activity)?;
+                    }
+                }
+                Some("turn/completed")
+                    if native_turn
+                        .as_deref()
+                        .is_some_and(|id| params["turn"]["id"] == id) =>
+                {
+                    return match params["turn"]["status"].as_str() {
+                        Some("completed") => Ok(()),
+                        Some("interrupted") => Err(Error::Interrupted),
+                        _ => Err(protocol(format!(
+                            "compaction turn {}: {}",
+                            params["turn"]["status"], params["turn"]["error"]
+                        ))),
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+
     async fn converse(
         &mut self,
         turn: Turn,
@@ -379,6 +453,11 @@ impl Client {
             "capabilities":{"experimentalApi":true,"optOutNotificationMethods":["turn/diff/updated"]}
         })).await?;
         self.rpc.write(json!({"method":"initialized"})).await?;
+        if turn.compact && turn.resume.is_none() {
+            return Err(Error::Invalid(
+                "manual compaction requires an existing native Codex session".into(),
+            ));
+        }
         let read_config = json!({"cwd":turn.cwd,"includeLayers":false});
         let config = self.request("config/read", read_config.clone()).await?;
         let model = turn
@@ -456,6 +535,9 @@ impl Client {
             .ok_or_else(|| protocol("missing native thread ID"))?;
         if turn.resume.as_ref().is_some_and(|id| id.0 != thread) {
             return Err(protocol("resume returned a different native thread"));
+        }
+        if turn.compact {
+            return self.compact(thread, recovery.stop, &update).await;
         }
         if let Some((parent, through)) = &turn.fork {
             let fork = &response["thread"];

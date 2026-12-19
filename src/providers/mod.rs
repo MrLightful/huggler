@@ -59,6 +59,7 @@ pub(crate) struct Turn {
     pub sample_suggestion: bool,
     pub fork: Option<(NativeThreadId, NativeTurnId)>,
     pub plan_mode: bool,
+    pub compact: bool,
     pub agent_tools: Option<AgentTools>,
     pub provider: Provider,
     pub instance: ProviderInstanceId,

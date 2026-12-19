@@ -183,6 +183,7 @@ async fn existing_database_gets_title_revisions_without_losing_names() -> Result
         "DROP TABLE workspace_launch;
          DROP INDEX thread_title_revision;
          ALTER TABLE thread_order DROP COLUMN title_revision;
+         ALTER TABLE turn_effect DROP COLUMN compact;
          ALTER TABLE turn_effect DROP COLUMN stop_hold;
          ALTER TABLE turn_effect DROP COLUMN retry_inline_context;
          ALTER TABLE turn_effect DROP COLUMN submitted_app_context;

@@ -505,7 +505,8 @@ impl Shared {
             turn.sample_suggestion = self.prompt_suggestions
                 && turn.provider == Provider::Codex
                 && db.can_sample_suggestion(run)?;
-            if let Some(url) = &self.endpoint
+            if !turn.compact
+                && let Some(url) = &self.endpoint
                 && db.permits_agent_tools(run)?
             {
                 turn.agent_tools = Some(crate::providers::AgentTools {
