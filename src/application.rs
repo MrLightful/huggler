@@ -31,6 +31,8 @@ pub trait AgentProjectCatalog: std::fmt::Debug + Send + Sync {
 pub struct AgentProjectAccess {
     pub title: String,
     pub can_launch: bool,
+    /// Repository bindings visible through this grant. None allows all project bindings.
+    pub repository_bindings: Option<Vec<RepositoryBindingId>>,
     pub workspace_base_ref: Option<String>,
     pub workspace_start_from_origin: bool,
 }
@@ -76,6 +78,13 @@ pub struct SecretRequest {
     pub expires: i64,
 }
 impl Huggler {
+    /// Return the registered project root, even when the thread uses a linked checkout.
+    #[cfg(feature = "application")]
+    pub fn thread_project_root(&self, thread: &ThreadId) -> Result<std::path::PathBuf> {
+        self.shared
+            .access(|db| db.project_root(&db.repository_thread_project(thread)?))
+    }
+
     /// Grant visibility (and optionally launch permission) to a specific run.
     /// Passing None withdraws access for that run.
     #[cfg(feature = "application")]

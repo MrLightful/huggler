@@ -1140,6 +1140,18 @@ async fn cross_project_launch_requires_host_access_and_follows_only_launched_thr
     let hidden = rt.open_project(hidden)?;
     let caller = launch(&rt, &source, "source", Provider::ClaudeAgent);
     let unrelated = launch(&rt, &destination, "unrelated", Provider::ClaudeAgent);
+    let previous_binding = rt.bind_repository(
+        &destination.id,
+        repository::Driver::GitHub,
+        "https://api.github.com",
+        "owner/old-remote",
+    )?;
+    let current_binding = rt.bind_repository(
+        &destination.id,
+        repository::Driver::GitHub,
+        "https://api.github.com",
+        "owner/current-remote",
+    )?;
     let ready = dir.path().join("ready");
     let granted = dir.path().join("granted");
     let args = json!({
@@ -1148,6 +1160,7 @@ async fn cross_project_launch_requires_host_access_and_follows_only_launched_thr
         "visible": visible.id, "hidden": hidden.id,
         "linked": linked.canonicalize()?, "unrelated": unrelated,
         "ready": ready, "granted": granted, "allowSetup": allow_setup,
+        "previousBinding": previous_binding.id, "currentBinding": current_binding.id,
     });
     let run = rt
         .send(
@@ -1179,6 +1192,7 @@ async fn cross_project_launch_requires_host_access_and_follows_only_launched_thr
             title: "Destination".into(),
             can_launch: true,
             workspace_base_ref: Some("refs/heads/main".into()),
+            repository_bindings: Some(vec![current_binding.id]),
             ..Default::default()
         }),
     )?;

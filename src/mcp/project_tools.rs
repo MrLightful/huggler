@@ -243,7 +243,6 @@ impl AgentServer {
                     let id = db.project(&root)?.id.0;
                     let repository = root.file_name().and_then(|name| name.to_str());
                     if let Some((_, entry)) = entries.iter_mut().find(|(key, _)| key == &id) {
-                        entry["title"] = json!(title);
                         entry["repositoryName"] = json!(repository);
                     } else {
                         entries.push((

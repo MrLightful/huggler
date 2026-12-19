@@ -144,6 +144,37 @@ fn repository_project(
     }
 }
 
+fn project_bindings(
+    db: &crate::store::Database,
+    token: &str,
+    project: &ProjectId,
+) -> HostResult<Vec<Binding>> {
+    let scope = db.agent_project_access(token, project, false)?;
+    match scope.and_then(|access| access.repository_bindings) {
+        Some(ids) => ids
+            .iter()
+            .map(|id| db.repository_binding(project, id))
+            .collect(),
+        None => db.repository_bindings(project),
+    }
+}
+
+fn authorized_binding(
+    db: &crate::store::Database,
+    token: &str,
+    project: &ProjectId,
+    id: &RepositoryBindingId,
+) -> HostResult<Binding> {
+    let scope = db.agent_project_access(token, project, false)?;
+    if scope
+        .and_then(|access| access.repository_bindings)
+        .is_some_and(|ids| !ids.contains(id))
+    {
+        return Err(Error::Forbidden);
+    }
+    db.repository_binding(project, id)
+}
+
 impl AgentServer {
     async fn github_binding(
         &self,
@@ -154,9 +185,9 @@ impl AgentServer {
         let (project, bindings) = self.0.access(|db| {
             let project = repository_project(db, token, target)?;
             let bindings = if let Some(requested) = requested {
-                vec![db.repository_binding(&project, requested)?]
+                vec![authorized_binding(db, token, &project, requested)?]
             } else {
-                db.repository_bindings(&project)?
+                project_bindings(db, token, &project)?
             };
             Ok((project, bindings))
         })?;
@@ -205,32 +236,31 @@ impl AgentServer {
                 "agent repository reads require GitHub".into(),
             ));
         }
-        self.0.access(|db| {
-            db.agent_project_access(token, &binding.project, false)?;
-            db.repository_binding(&binding.project, &binding.id)?;
-            Ok(())
-        })?;
+        self.0
+            .access(|db| authorized_binding(db, token, &binding.project, &binding.id))?;
         let access = self
             .0
             .agent_repository_access
             .clone()
             .ok_or(Error::LoginRequired)?;
-        let binding_project = binding.project.clone();
-        let binding = binding.clone();
+        let credential_binding = binding.clone();
         let name = self.0.output.name.clone();
         let result = tokio::task::spawn_blocking(move || {
-            let credential = access
-                .authorization(&binding)
-                .map_err(|error| match error {
-                    Error::LoginRequired | Error::Forbidden => error,
-                    _ => Error::Integration("host could not resolve repository credentials".into()),
-                })?;
-            RepositoryClient::new(binding, credential.as_deref(), &name)
+            let credential =
+                access
+                    .authorization(&credential_binding)
+                    .map_err(|error| match error {
+                        Error::LoginRequired | Error::Forbidden => error,
+                        _ => Error::Integration(
+                            "host could not resolve repository credentials".into(),
+                        ),
+                    })?;
+            RepositoryClient::new(credential_binding, credential.as_deref(), &name)
         })
         .await
         .map_err(|error| Error::Worker(error.to_string()))?;
         self.0
-            .access(|db| db.agent_project_access(token, &binding_project, false))?;
+            .access(|db| authorized_binding(db, token, &binding.project, &binding.id))?;
         result
     }
 
@@ -242,7 +272,22 @@ impl AgentServer {
     ) -> CallToolResult {
         self.tool_result(
             self.0
-                .access(|db| repository_project(db, token, project))
+                .access(|db| {
+                    let project = repository_project(db, token, project)?;
+                    if let Some(id) = result
+                        .as_ref()
+                        .ok()
+                        .and_then(|value| value["bindingId"].as_str())
+                    {
+                        authorized_binding(
+                            db,
+                            token,
+                            &project,
+                            &RepositoryBindingId(id.to_owned()),
+                        )?;
+                    }
+                    Ok(())
+                })
                 .and(result),
         )
     }
@@ -285,9 +330,7 @@ impl AgentServer {
             client
         } else {
             let fork = self.0.access(|db| {
-                db.agent_project_access(token, &binding.project, false)?;
-                Ok(db
-                    .repository_bindings(&binding.project)?
+                Ok(project_bindings(db, token, &binding.project)?
                     .into_iter()
                     .find(|candidate| {
                         candidate.driver == Driver::GitHub
@@ -336,8 +379,9 @@ impl AgentServer {
         Parameters(input): Parameters<RepositoryTarget>,
     ) -> CallToolResult {
         self.tool_result(self.0.access(|db| {
-            let project = repository_project(db, bearer(&parts.headers)?, input.project_id.as_ref())?;
-            let repositories: Vec<_> = db.repository_bindings(&project)?.into_iter().map(|binding| {
+            let token = bearer(&parts.headers)?;
+            let project = repository_project(db, token, input.project_id.as_ref())?;
+            let repositories: Vec<_> = project_bindings(db, token, &project)?.into_iter().map(|binding| {
                 json!({"bindingId": binding.id, "driver": binding.driver, "repository": binding.repository})
             }).collect();
             Ok(json!({"repositories": repositories}))

@@ -46,17 +46,18 @@ impl Database {
     ) -> Result<()> {
         if let Some(access) = access {
             self.db.execute(
-                "INSERT INTO agent_project_access VALUES(?1,?2,?3,?4,?5,?6)
+                "INSERT INTO agent_project_access VALUES(?1,?2,?3,?4,?5,?6,?7)
                  ON CONFLICT(run_id,project_id) DO UPDATE SET title=excluded.title,
                     can_launch=excluded.can_launch,base_ref=excluded.base_ref,
-                    start_from_origin=excluded.start_from_origin",
+                    start_from_origin=excluded.start_from_origin,repository_bindings=excluded.repository_bindings",
                 params![
                     run.0,
                     project.0,
                     access.title,
                     access.can_launch,
                     access.workspace_base_ref,
-                    access.workspace_start_from_origin
+                    access.workspace_start_from_origin,
+                    access.repository_bindings.as_ref().map(serde_json::to_string).transpose()?,
                 ],
             )?;
         } else {
@@ -121,21 +122,26 @@ impl Database {
         }
         self.db
             .query_row(
-                "SELECT title,can_launch,base_ref,start_from_origin FROM agent_project_access
+                "SELECT title,can_launch,base_ref,start_from_origin,repository_bindings FROM agent_project_access
              WHERE run_id=?1 AND project_id=?2 AND (?3=0 OR can_launch=1)",
                 params![run.0, project.0, launch],
                 |row| {
-                    Ok(AgentProjectAccess {
+                    let bindings: Option<String> = row.get(4)?;
+                    Ok((AgentProjectAccess {
                         title: row.get(0)?,
                         can_launch: row.get(1)?,
                         workspace_base_ref: row.get(2)?,
                         workspace_start_from_origin: row.get(3)?,
-                    })
+                        repository_bindings: None,
+                    }, bindings))
                 },
             )
             .optional()?
-            .map(Some)
             .ok_or(Error::Forbidden)
+            .and_then(|(mut access, bindings)| {
+                access.repository_bindings = bindings.as_deref().map(serde_json::from_str).transpose()?;
+                Ok(Some(access))
+            })
     }
 
     pub(crate) fn project_tool_scope(

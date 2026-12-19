@@ -216,6 +216,10 @@ for line in sys.stdin:
             page = call("project_list", limit=1)
             rest = call("project_list", cursor=page["nextCursor"])
             projects = page["projects"] + rest["projects"]
+            bindings = call("repository_list", projectId=args["destination"])["repositories"]
+            assert [binding["bindingId"] for binding in bindings] == [args["currentBinding"]]
+            assert call("issue_read", projectId=args["destination"], number=12,
+                        bindingId=args["previousBinding"])["code"] == "forbidden"
             assert {p["projectId"] for p in projects} == {args["source"], dest, args["visible"]}
             assert call("project_read", projectId=dest)["root"] == args["root"]
             assert call("project_read", projectId=args["hidden"])["code"] == "forbidden"

@@ -44,7 +44,7 @@ The project and worktree tools require the `application` feature. `thread_launch
 
 Use `projectId` on `project_read`, `project_refs`, and `worktree_list` to inspect an authorized destination. Omit it to inspect the caller's project. Hosts can configure `HugglerOptions::agent_project_catalog` to provide discoverable destinations. Hosts grant access to repository contents and launch permission for a specific run through `Huggler::set_agent_project_access`. A cross-project launch grants the source conversation access to that exact thread through `thread_read` and `thread_wait`. Hosts can withdraw that access with `Huggler::revoke_agent_launch_follow`.
 
-Repository tools require the `application` feature. Use `projectId` to choose an authorized destination. Omit it to use the caller's project. Configure `HugglerOptions::agent_repository_access` with an `AgentRepositoryAccess` implementation to supply credentials and an optional default repository binding. Fork checks require a binding for the head repository in the same project and at the same service origin.
+Repository tools require the `application` feature. Use `projectId` to choose an authorized destination. Omit it to use the caller's project. Hosts can restrict a cross-project grant to specific repository bindings. Configure `HugglerOptions::agent_repository_access` with an `AgentRepositoryAccess` implementation to supply credentials and an optional default repository binding. Fork checks require a binding for the head repository in the same project and at the same service origin.
 
 ## Scope and policy
 
