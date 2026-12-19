@@ -34,6 +34,9 @@ pub struct HugglerOptions {
     /// Enable caller-scoped orchestration tools over loopback HTTP.
     pub agent_tools: bool,
     pub agent_policy: crate::application::AgentPolicy,
+    /// Host-selected repository names visible in project discovery.
+    #[cfg(feature = "application")]
+    pub agent_project_catalog: Option<Arc<dyn crate::application::AgentProjectCatalog>>,
     /// Host-selected credentials and default binding for agent repository reads.
     #[cfg(feature = "application")]
     pub agent_repository_access: Option<Arc<dyn crate::repository::AgentRepositoryAccess>>,
@@ -67,6 +70,8 @@ impl HugglerOptions {
             output: Default::default(),
             agent_tools: false,
             agent_policy: Default::default(),
+            #[cfg(feature = "application")]
+            agent_project_catalog: None,
             #[cfg(feature = "application")]
             agent_repository_access: None,
             #[cfg(feature = "application")]
@@ -128,6 +133,8 @@ pub(crate) struct Shared {
     #[cfg(feature = "application")]
     pub(crate) services: Mutex<crate::services::Registry>,
     pub(crate) agent_policy: crate::application::AgentPolicy,
+    #[cfg(feature = "application")]
+    pub(crate) agent_project_catalog: Option<Arc<dyn crate::application::AgentProjectCatalog>>,
     #[cfg(feature = "application")]
     pub(crate) agent_repository_access: Option<Arc<dyn crate::repository::AgentRepositoryAccess>>,
     #[cfg(feature = "application")]
@@ -619,6 +626,8 @@ impl Huggler {
             #[cfg(feature = "application")]
             services: Mutex::default(),
             agent_policy: options.agent_policy,
+            #[cfg(feature = "application")]
+            agent_project_catalog: options.agent_project_catalog,
             #[cfg(feature = "application")]
             agent_repository_access: options.agent_repository_access,
             #[cfg(feature = "application")]

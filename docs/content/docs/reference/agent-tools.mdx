@@ -19,13 +19,13 @@ When the host enables agent tools, supported providers receive a loopback Stream
 | `thread_search` | Search top-level conversations in the caller's project by title or saved message text. |
 | `thread_wait` | Observe a specific run or the latest run in a project conversation, an authorized launched thread, or an owned child. Returns on completion, pending human input, or timeout. |
 | `thread_update` | Rename the caller's top-level conversation using the `titleRevision` from `thread_read` and a stable request key. |
-| `project_list` | List registered projects visible to the run, with their IDs, titles, and launch grants. |
-| `project_read` | Read a visible project's root and available Git defaults. |
+| `project_list` | List discoverable projects with their IDs, titles, and launch grants. |
+| `project_read` | Read an accessible project's root and available Git defaults. |
 | `worktree_status` | Report the caller's bound checkout, branch, HEAD, and setup state. |
-| `worktree_list` | List Git-registered checkouts of a visible project, including detached worktrees. |
+| `worktree_list` | List Git-registered checkouts of an accessible project, including detached worktrees. |
 | `project_refs` | List local and locally known remote-tracking branches. |
 | `thread_launch` | Start an independent conversation in the project root, an existing worktree, or a new managed worktree. Use `projectId` to select a host-authorized destination. Reuse `clientRequestId` for retries. |
-| `repository_list` | List bindings in the caller's project. |
+| `repository_list` | List bindings in the caller's project or an authorized destination. |
 | `pull_request_read` | Read a GitHub pull request by exact number. |
 | `pull_request_list` | Page through GitHub pull requests by state and branch. |
 | `pull_request_checks` | Read check runs for the exact GitHub pull request head commit. |
@@ -42,9 +42,9 @@ Use the tool schemas exposed by MCP for arguments. Fields such as `threadId`, `r
 
 The project and worktree tools require the `application` feature. `thread_launch` uses the caller's provider instance and denies launches from plan mode. Hosts can set `workspace_base_ref` and `workspace_start_from_origin` in `AgentPolicy`. Remote bases use locally known refs. Remote ref refresh belongs to the host. Hosts can supply an explicit setup command for a newly provisioned worktree through `HugglerOptions::agent_workspace_setup`. Setup must succeed before launch acceptance.
 
-Use `projectId` on `project_read`, `project_refs`, and `worktree_list` to inspect a visible destination. Omit it to inspect the caller's project. Hosts grant visibility and launch permission for a specific run through `Huggler::set_agent_project_access`. A cross-project launch grants the source conversation access to that exact thread through `thread_read` and `thread_wait`. Hosts can withdraw that access with `Huggler::revoke_agent_launch_follow`.
+Use `projectId` on `project_read`, `project_refs`, and `worktree_list` to inspect an authorized destination. Omit it to inspect the caller's project. Hosts can configure `HugglerOptions::agent_project_catalog` to provide discoverable destinations. Hosts grant access to repository contents and launch permission for a specific run through `Huggler::set_agent_project_access`. A cross-project launch grants the source conversation access to that exact thread through `thread_read` and `thread_wait`. Hosts can withdraw that access with `Huggler::revoke_agent_launch_follow`.
 
-Repository tools require the `application` feature. Configure `HugglerOptions::agent_repository_access` with an `AgentRepositoryAccess` implementation to supply credentials and an optional default repository binding. Fork checks require a binding for the head repository in the same project and at the same service origin.
+Repository tools require the `application` feature. Use `projectId` to choose an authorized destination. Omit it to use the caller's project. Configure `HugglerOptions::agent_repository_access` with an `AgentRepositoryAccess` implementation to supply credentials and an optional default repository binding. Fork checks require a binding for the head repository in the same project and at the same service origin.
 
 ## Scope and policy
 

@@ -19,6 +19,12 @@ pub struct AgentPolicy {
     /// Maximum seconds between request and consumption. None disables requests.
     pub secret_ttl_seconds: Option<u32>,
 }
+/// Saved repositories the host makes discoverable without granting access to their contents.
+#[cfg(feature = "application")]
+pub trait AgentProjectCatalog: std::fmt::Debug + Send + Sync {
+    fn repositories(&self) -> Vec<(std::path::PathBuf, String)>;
+}
+
 /// Host-authorized visibility and launch defaults for a registered project.
 #[cfg(feature = "application")]
 #[derive(Clone, Debug, Default)]

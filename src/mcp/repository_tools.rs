@@ -13,6 +13,8 @@ use serde_json::Value;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PullRequestRead {
     #[schemars(with = "Option<String>")]
+    project_id: Option<ProjectId>,
+    #[schemars(with = "Option<String>")]
     binding_id: Option<RepositoryBindingId>,
     number: PullRequestNumber,
 }
@@ -20,6 +22,8 @@ struct PullRequestRead {
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct IssueRead {
+    #[schemars(with = "Option<String>")]
+    project_id: Option<ProjectId>,
     #[schemars(with = "Option<String>")]
     binding_id: Option<RepositoryBindingId>,
     number: IssueNumber,
@@ -57,10 +61,19 @@ struct Checks {
 #[serde(rename_all = "camelCase")]
 struct RepositoryPage {
     #[schemars(with = "Option<String>")]
+    project_id: Option<ProjectId>,
+    #[schemars(with = "Option<String>")]
     binding_id: Option<RepositoryBindingId>,
     cursor: Option<String>,
     #[schemars(range(min = 1, max = 50))]
     limit: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RepositoryTarget {
+    #[schemars(with = "Option<String>")]
+    project_id: Option<ProjectId>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -117,14 +130,29 @@ impl RepositoryCursor {
     }
 }
 
+fn repository_project(
+    db: &crate::store::Database,
+    token: &str,
+    target: Option<&ProjectId>,
+) -> HostResult<ProjectId> {
+    if let Some(project) = target {
+        db.agent_project_access(token, project, false)?;
+        Ok(project.clone())
+    } else {
+        let (_, _, project) = db.caller(token)?;
+        Ok(project)
+    }
+}
+
 impl AgentServer {
     async fn github_binding(
         &self,
         token: &str,
+        target: Option<&ProjectId>,
         requested: Option<&RepositoryBindingId>,
     ) -> HostResult<Binding> {
         let (project, bindings) = self.0.access(|db| {
-            let (_, _, project) = db.caller(token)?;
+            let project = repository_project(db, token, target)?;
             let bindings = if let Some(requested) = requested {
                 vec![db.repository_binding(&project, requested)?]
             } else {
@@ -178,8 +206,8 @@ impl AgentServer {
             ));
         }
         self.0.access(|db| {
-            let (_, _, project) = db.caller(token)?;
-            db.repository_binding(&project, &binding.id)?;
+            db.agent_project_access(token, &binding.project, false)?;
+            db.repository_binding(&binding.project, &binding.id)?;
             Ok(())
         })?;
         let access = self
@@ -187,6 +215,7 @@ impl AgentServer {
             .agent_repository_access
             .clone()
             .ok_or(Error::LoginRequired)?;
+        let binding_project = binding.project.clone();
         let binding = binding.clone();
         let name = self.0.output.name.clone();
         let result = tokio::task::spawn_blocking(move || {
@@ -200,17 +229,31 @@ impl AgentServer {
         })
         .await
         .map_err(|error| Error::Worker(error.to_string()))?;
-        self.0.access(|db| db.caller(token))?;
+        self.0
+            .access(|db| db.agent_project_access(token, &binding_project, false))?;
         result
     }
 
-    fn repository_result(&self, token: &str, result: HostResult<Value>) -> CallToolResult {
-        self.tool_result(self.0.access(|db| db.caller(token)).and(result))
+    fn repository_result(
+        &self,
+        token: &str,
+        project: Option<&ProjectId>,
+        result: HostResult<Value>,
+    ) -> CallToolResult {
+        self.tool_result(
+            self.0
+                .access(|db| repository_project(db, token, project))
+                .and(result),
+        )
     }
 
     async fn read_checks(&self, token: &str, input: Checks) -> HostResult<Value> {
         let binding = self
-            .github_binding(token, input.page.binding_id.as_ref())
+            .github_binding(
+                token,
+                input.page.project_id.as_ref(),
+                input.page.binding_id.as_ref(),
+            )
             .await?;
         let client = self.github_client(token, &binding).await?;
         let pull = client.read_agent_pull_request(&input.number).await?;
@@ -242,9 +285,9 @@ impl AgentServer {
             client
         } else {
             let fork = self.0.access(|db| {
-                let (_, _, project) = db.caller(token)?;
+                db.agent_project_access(token, &binding.project, false)?;
                 Ok(db
-                    .repository_bindings(&project)?
+                    .repository_bindings(&binding.project)?
                     .into_iter()
                     .find(|candidate| {
                         candidate.driver == Driver::GitHub
@@ -284,10 +327,16 @@ impl AgentServer {
 
 #[tool_router(router = repository_tool_router, vis = "pub(super)")]
 impl AgentServer {
-    #[tool(description = "List repository bindings available in the caller's project.")]
-    fn repository_list(&self, Extension(parts): Extension<Parts>) -> CallToolResult {
+    #[tool(
+        description = "List repository bindings in an accessible project. Omit projectId for the caller's project."
+    )]
+    fn repository_list(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(input): Parameters<RepositoryTarget>,
+    ) -> CallToolResult {
         self.tool_result(self.0.access(|db| {
-            let (_, _, project) = db.caller(bearer(&parts.headers)?)?;
+            let project = repository_project(db, bearer(&parts.headers)?, input.project_id.as_ref())?;
             let repositories: Vec<_> = db.repository_bindings(&project)?.into_iter().map(|binding| {
                 json!({"bindingId": binding.id, "driver": binding.driver, "repository": binding.repository})
             }).collect();
@@ -309,14 +358,14 @@ impl AgentServer {
         };
         let result = async {
             let binding = self
-                .github_binding(token, input.binding_id.as_ref())
+                .github_binding(token, input.project_id.as_ref(), input.binding_id.as_ref())
                 .await?;
             let client = self.github_client(token, &binding).await?;
             let item = client.read_agent_pull_request(&input.number).await?.data;
             Ok(json!({"bindingId": binding.id, "pullRequest": item}))
         }
         .await;
-        self.repository_result(token, result)
+        self.repository_result(token, input.project_id.as_ref(), result)
     }
 
     #[tool(
@@ -331,9 +380,14 @@ impl AgentServer {
             Ok(token) => token,
             Err(error) => return self.tool_result(Err::<Value, _>(error)),
         };
+        let project = input.page.project_id.clone();
         let result = async {
             let binding = self
-                .github_binding(token, input.page.binding_id.as_ref())
+                .github_binding(
+                    token,
+                    input.page.project_id.as_ref(),
+                    input.page.binding_id.as_ref(),
+                )
                 .await?;
             let cursor = RepositoryCursor::resolve(
                 input.page,
@@ -348,7 +402,7 @@ impl AgentServer {
             cursor.result("pullRequests", items, next)
         }
         .await;
-        self.repository_result(token, result)
+        self.repository_result(token, project.as_ref(), result)
     }
 
     #[tool(
@@ -363,8 +417,9 @@ impl AgentServer {
             Ok(token) => token,
             Err(error) => return self.tool_result(Err::<Value, _>(error)),
         };
+        let project = input.page.project_id.clone();
         let result = self.read_checks(token, input).await;
-        self.repository_result(token, result)
+        self.repository_result(token, project.as_ref(), result)
     }
 
     #[tool(description = "Read a GitHub issue by its exact number.")]
@@ -379,14 +434,14 @@ impl AgentServer {
         };
         let result = async {
             let binding = self
-                .github_binding(token, input.binding_id.as_ref())
+                .github_binding(token, input.project_id.as_ref(), input.binding_id.as_ref())
                 .await?;
             let client = self.github_client(token, &binding).await?;
             let item = client.read_agent_issue(&input.number).await?;
             Ok(json!({"bindingId": binding.id, "issue": item}))
         }
         .await;
-        self.repository_result(token, result)
+        self.repository_result(token, input.project_id.as_ref(), result)
     }
 
     #[tool(
@@ -401,9 +456,14 @@ impl AgentServer {
             Ok(token) => token,
             Err(error) => return self.tool_result(Err::<Value, _>(error)),
         };
+        let project = input.page.project_id.clone();
         let result = async {
             let binding = self
-                .github_binding(token, input.page.binding_id.as_ref())
+                .github_binding(
+                    token,
+                    input.page.project_id.as_ref(),
+                    input.page.binding_id.as_ref(),
+                )
                 .await?;
             let cursor = RepositoryCursor::resolve(
                 input.page,
@@ -418,6 +478,6 @@ impl AgentServer {
             cursor.result("issues", items, next)
         }
         .await;
-        self.repository_result(token, result)
+        self.repository_result(token, project.as_ref(), result)
     }
 }

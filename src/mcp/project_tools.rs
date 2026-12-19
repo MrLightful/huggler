@@ -220,30 +220,62 @@ impl AgentServer {
 #[tool_router(router = workspace_tool_router, vis = "pub(super)")]
 impl AgentServer {
     #[tool(
-        description = "List registered projects visible to this run and whether it can launch there."
+        description = "List discoverable projects and whether this run can launch there. Follow nextCursor for additional results."
     )]
-    fn project_list(
+    async fn project_list(
         &self,
         Extension(parts): Extension<Parts>,
         Parameters(input): Parameters<InventoryPage>,
     ) -> CallToolResult {
-        self.tool_result(self.0.access(|db| {
-            let (project, mut entries) = db.agent_projects(bearer(&parts.headers)?)?;
-            if let Some(query) = &input.query {
-                let query = query.to_ascii_lowercase();
-                entries.retain(|(id, entry)| {
-                    id.to_ascii_lowercase().contains(&query)
-                        || entry["title"]
-                            .as_str()
-                            .is_some_and(|title| title.to_ascii_lowercase().contains(&query))
-                });
-            }
-            page(&project, "projects", input, entries, "projects")
-        }))
+        let runtime = self.0.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let token = bearer(&parts.headers)?;
+            runtime.access(|db| db.caller(token))?;
+            #[cfg(feature = "application")]
+            let catalog = runtime
+                .agent_project_catalog
+                .as_ref()
+                .map_or_else(Vec::new, |catalog| catalog.repositories());
+            runtime.access(|db| {
+                let (project, mut entries) = db.agent_projects(token)?;
+                #[cfg(feature = "application")]
+                for (root, title) in catalog {
+                    let id = db.project(&root)?.id.0;
+                    let repository = root.file_name().and_then(|name| name.to_str());
+                    if let Some((_, entry)) = entries.iter_mut().find(|(key, _)| key == &id) {
+                        entry["title"] = json!(title);
+                        entry["repositoryName"] = json!(repository);
+                    } else {
+                        entries.push((
+                            id.clone(),
+                            json!({
+                                "projectId": id, "title": title, "repositoryName": repository,
+                                "canLaunch": false,
+                            }),
+                        ));
+                    }
+                }
+                if let Some(query) = &input.query {
+                    let query = query.to_ascii_lowercase();
+                    entries.retain(|(id, entry)| {
+                        id.to_ascii_lowercase().contains(&query)
+                            || ["title", "repositoryName"].iter().any(|field| {
+                                entry[field]
+                                    .as_str()
+                                    .is_some_and(|text| text.to_ascii_lowercase().contains(&query))
+                            })
+                    });
+                }
+                page(&project, "projects", input, entries, "projects")
+            })
+        })
+        .await
+        .unwrap_or_else(|error| Err(Error::Worker(error.to_string())));
+        self.tool_result(result)
     }
 
     #[tool(
-        description = "Read the registered project root and its Git defaults. Omit projectId for your project."
+        description = "Read the root and Git defaults of an accessible project. Omit projectId for your project."
     )]
     async fn project_read(
         &self,
@@ -262,7 +294,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "List Git-registered checkouts in a visible project, including detached worktrees."
+        description = "List Git-registered checkouts in an accessible project, including detached worktrees."
     )]
     async fn worktree_list(
         &self,
@@ -274,7 +306,7 @@ impl AgentServer {
     }
 
     #[tool(
-        description = "List local and locally known remote-tracking branches in a visible project. This does not fetch."
+        description = "List local and locally known remote-tracking branches in an accessible project. This does not fetch."
     )]
     async fn project_refs(
         &self,
